@@ -474,6 +474,14 @@ pub use mac::{
     web_area,
 };
 
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::{
+    board_labels, controls_near, element_at, focused, labelled_near, named_on_screen, on_top, press, screen_key, trusted,
+    web_area,
+};
+
 
 /// Two named things on screen to check the model's aim against: short,
 /// unique labels, on the display, not the target itself; the nearest to
@@ -565,51 +573,51 @@ fn board_edge(labels: &[Element], symbols: &str, files: bool) -> Option<[f64; 8]
     None
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn element_at(_: f64, _: f64) -> Option<Element> {
     None
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn controls_near(_: (f64, f64), _: f64) -> Vec<Element> {
     Vec::new()
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn labelled_near(_: (f64, f64), _: f64, _: &str) -> Vec<Element> {
     Vec::new()
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn focused() -> Option<(Element, Option<String>, bool)> {
     None
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn trusted() -> bool {
     false
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn press(e: &Element) -> Result<(), &'static str> {
     if !pressable(&e.role) {
         return Err("not a button or link");
     }
     Err("not supported on this platform")
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn on_top(_: &Element) -> bool {
     true
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn named_on_screen(_: Option<(f64, f64)>) -> Vec<Element> {
     Vec::new()
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn board_labels() -> Vec<Element> {
     Vec::new()
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn screen_key(_: Option<(f64, f64)>) -> Option<String> {
     None
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn web_area() -> Option<(f64, f64, f64, f64)> {
     None
 }
