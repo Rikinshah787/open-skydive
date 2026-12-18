@@ -1704,6 +1704,28 @@ impl Agent {
         self.log("terminal", &format!("{outcome}: {cmd}"));
     }
 
+    /// A cancelled command must not stay on the terminal's line: ctrl+u
+    /// kills the whole line in bash, zsh and fish (cursor at the end), so
+    /// the cancelled command cannot be run later by a stray Enter. Only
+    /// sends when the terminal `app` is still the focused one (checked the
+    /// same way `terminal_verdict` picks `app`), so the keys never go to
+    /// another program. Returns true when ctrl+u was sent.
+    fn clear_terminal_line(&mut self, app: &str) -> bool {
+        let focused = match crate::apps::focused_class().as_deref() {
+            Some(class) if guard::is_terminal(class) => Some(class.to_string()),
+            None => self.opened_terminal.clone(),
+            _ => None,
+        };
+        self.term_line.reset();
+        if focused.as_deref() != Some(app) {
+            return false;
+        }
+        let Ok(ctl) = self.ctl_mut() else {
+            return false;
+        };
+        ctl.key_combo("ctrl+u").is_ok()
+    }
+
     /// Settings › Behavior › "Wait for my OK…". Off turns every check
     /// added with it off too (the real button, Return to send, Reply after
     /// typing), so a misfire can be switched off at once.
@@ -1821,6 +1843,12 @@ impl Agent {
                     self.log("review", &format!("cancelled: {reason}"));
                     if let Some((app, cmd)) = term {
                         self.terminal_outcome(&app, &cmd, "cancelled");
+                        if self.clear_terminal_line(&app) {
+                            return (
+                                "The user cancelled this action during review, and the command was cleared from the terminal's line. Do not retry it unless they ask.".into(),
+                                After::Continue,
+                            );
+                        }
                     }
                     return (
                         "The user cancelled this action during review. Do not retry it unless they ask.".into(),
