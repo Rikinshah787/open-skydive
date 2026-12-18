@@ -226,6 +226,92 @@ pub(crate) fn normalise_combo(c: &str) -> String {
     parts.join("+")
 }
 
+/// Known terminal apps and their Wayland classes, where the agent works a
+/// terminal like a person: types a command, presses Enter. Matched exactly,
+/// case-insensitively.
+const TERMINAL_APPS: &[&str] = &[
+    "kitty", "alacritty", "foot", "footclient", "wezterm", "org.wezfurlong.wezterm", "com.mitchellh.ghostty", "ghostty",
+    "org.gnome.ptyxis", "ptyxis", "org.gnome.terminal", "gnome-terminal-server", "org.gnome.console", "kgx", "konsole",
+    "org.kde.konsole", "xterm", "uxterm", "tilix", "com.gexperts.tilix", "terminator", "xfce4-terminal", "lxterminal",
+    "st", "urxvt", "terminal", "iterm2", "warp", "hyper", "tabby",
+];
+
+/// Whether `app` is a terminal: an exact (case-insensitive) match on a
+/// known terminal name or Wayland class.
+pub fn is_terminal(app: &str) -> bool {
+    TERMINAL_APPS.contains(&app.trim().to_lowercase().as_str())
+}
+
+/// Whether this action runs what is on a terminal's line: a plain Enter /
+/// Return / KP_Enter with no modifiers, or text carrying a newline, which
+/// sends the line.
+pub fn terminal_runs(action: &Action) -> bool {
+    match action {
+        Action::Key { combo } => {
+            let n = normalise_combo(combo);
+            n == "enter" || n == "return" || n == "kp_enter"
+        }
+        Action::Type { text } => text.contains(['\n', '\r']),
+        _ => false,
+    }
+}
+
+/// The commands `line` (what is already on the terminal line) and
+/// `executed` (typed text ending in a newline) run: the line plus the
+/// first piece is one command, every newline-terminated piece after it is
+/// its own, joined with " ⏎ " so every command is visible. A `\r\n`
+/// counts as one newline. Empty pieces (blank lines) run nothing and are
+/// left out.
+fn run_lines(line: &str, executed: &str) -> String {
+    let executed = executed.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines: Vec<String> = Vec::new();
+    for (i, piece) in executed.split('\n').enumerate() {
+        let cmd = if i == 0 { format!("{line}{piece}") } else { piece.to_string() };
+        if !cmd.is_empty() {
+            lines.push(cmd);
+        }
+    }
+    lines.join(" ⏎ ")
+}
+
+/// The text typed into a terminal since its last Enter: the command line
+/// the terminal guard checks. Pure, so it can be tested without windows.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct TermLine {
+    text: String,
+}
+
+impl TermLine {
+    /// Text typed into the terminal. `Some(command)` when the text carries
+    /// a newline: every line it runs (see `run_lines`), up to and
+    /// including the last one. Whatever follows the last newline stays on
+    /// the line.
+    pub fn feed_type(&mut self, text: &str) -> Option<String> {
+        let Some(end) = text.rfind(['\n', '\r']) else {
+            self.text.push_str(text);
+            return None;
+        };
+        let old = std::mem::take(&mut self.text);
+        self.text = text[end + 1..].to_string();
+        Some(run_lines(&old, &text[..=end]))
+    }
+
+    /// Enter: the line as it stands, which runs now. The line is empty after.
+    pub fn enter(&mut self) -> String {
+        std::mem::take(&mut self.text)
+    }
+
+    /// The command `text` would run if typed now: the line as it stands
+    /// plus every line `text`'s newlines would run. Nothing is fed in: the
+    /// text was blocked, so it never reached the terminal.
+    pub fn blocked_with(&self, text: &str) -> String {
+        match text.rfind(['\n', '\r']) {
+            Some(end) => run_lines(&self.text, &text[..=end]),
+            None => format!("{}{}", self.text, text),
+        }
+    }
+}
+
 pub fn check(p: &Planned) -> Verdict {
     match &p.action {
         Action::Type { text } => {
@@ -404,5 +490,99 @@ mod tests {
     fn allows_ordinary_actions() {
         assert_eq!(check(&planned(Action::Type { text: "hello world".into() }, false)), Verdict::Allow);
         assert_eq!(check(&planned(Action::Key { combo: "cmd+c".into() }, false)), Verdict::Allow);
+    }
+
+    #[test]
+    fn terminals_are_recognised_by_their_name() {
+        for t in [
+            "kitty", "Alacritty", "foot", "footclient", "wezterm", "org.wezfurlong.wezterm", "com.mitchellh.ghostty", "ghostty",
+            "org.gnome.Ptyxis", "ptyxis", "org.gnome.Terminal", "gnome-terminal-server", "org.gnome.Console", "kgx", "konsole",
+            "org.kde.konsole", "xterm", "uxterm", "tilix", "com.gexperts.Tilix", "terminator", "xfce4-terminal", "lxterminal",
+            "st", "urxvt", "Terminal", "iTerm2", "Warp", "Hyper", "Tabby",
+        ] {
+            assert!(is_terminal(t), "{t}");
+        }
+        assert!(is_terminal("KITTY"));
+        assert!(is_terminal(" org.gnome.Ptyxis "));
+        for n in ["firefox", "Code", "org.gnome.Nautilus", "Google Chrome", "Open Skydive", "", "terminal-ish"] {
+            assert!(!is_terminal(n), "{n}");
+        }
+    }
+
+    #[test]
+    fn a_plain_enter_or_newline_runs_the_line() {
+        let key = |c: &str| Action::Key { combo: c.into() };
+        assert!(terminal_runs(&key("enter")));
+        assert!(terminal_runs(&key("Enter")));
+        assert!(terminal_runs(&key("return")));
+        assert!(terminal_runs(&key("Return")));
+        assert!(terminal_runs(&key("KP_Enter")));
+        assert!(!terminal_runs(&key("shift+enter")));
+        assert!(!terminal_runs(&key("cmd+return")));
+        assert!(!terminal_runs(&key("ctrl+enter")));
+        assert!(!terminal_runs(&key("tab")));
+        assert!(terminal_runs(&Action::Type { text: "ls\n".into() }));
+        assert!(terminal_runs(&Action::Type { text: "ls\r".into() }));
+        assert!(!terminal_runs(&Action::Type { text: "ls".into() }));
+        assert!(!terminal_runs(&Action::Click { at: None, button: "left".into(), clicks: 1, target: None }));
+    }
+
+    #[test]
+    fn the_terminal_line_is_kept_until_enter_runs_it() {
+        let mut line = TermLine::default();
+        assert_eq!(line.feed_type("ls"), None);
+        assert_eq!(line.feed_type(" -la"), None);
+        assert_eq!(line.enter(), "ls -la");
+        assert_eq!(line.enter(), "");
+        let mut line = TermLine::default();
+        assert_eq!(line.feed_type("echo "), None);
+        assert_eq!(line.feed_type("hi\n").as_deref(), Some("echo hi"));
+        assert_eq!(line.enter(), "");
+        // Text after the last newline stays on the line for the next Enter.
+        let mut line = TermLine::default();
+        assert_eq!(line.feed_type("a\nb").as_deref(), Some("a"));
+        assert_eq!(line.enter(), "b");
+        // Blocked text never reaches the terminal: it composes with the line.
+        let mut line = TermLine::default();
+        line.feed_type("ls");
+        assert_eq!(line.blocked_with(" && rm -rf /"), "ls && rm -rf /");
+        assert_eq!(line.blocked_with("x\ny"), "lsx");
+        assert_eq!(line.enter(), "ls");
+    }
+
+    #[test]
+    fn every_newline_in_typed_text_runs_its_line() {
+        // type_text sends the whole text at once: every newline runs a command.
+        let mut line = TermLine::default();
+        let cmd = line.feed_type("ls\nrm x\n").unwrap();
+        assert_eq!(cmd, "ls ⏎ rm x");
+        assert_eq!(line.enter(), "");
+        // The line as it stands is part of the first command, not its own.
+        let mut line = TermLine::default();
+        line.feed_type("ls");
+        assert_eq!(line.feed_type(" && rm\n").as_deref(), Some("ls && rm"));
+        // A typed newline runs what was already on the line, then the next.
+        let mut line = TermLine::default();
+        line.feed_type("ls");
+        assert_eq!(line.feed_type("\necho hi\n").as_deref(), Some("ls ⏎ echo hi"));
+        // \r\n is one newline: both run, no stray \r or \n in the command.
+        let mut line = TermLine::default();
+        let cmd = line.feed_type("x\r\ny\r\n").unwrap();
+        assert_eq!(cmd, "x ⏎ y");
+        assert!(!cmd.contains('\r') && !cmd.contains('\n'), "{cmd:?}");
+        assert_eq!(line.enter(), "");
+        // Only the lines the newlines end run; the rest stays on the line.
+        let mut line = TermLine::default();
+        assert_eq!(line.feed_type("a\nb\nc").as_deref(), Some("a ⏎ b"));
+        assert_eq!(line.enter(), "c");
+        // Blank lines run nothing.
+        let mut line = TermLine::default();
+        assert_eq!(line.feed_type("a\n\nb\n").as_deref(), Some("a ⏎ b"));
+        // Blocked text composes the same way, without being fed in.
+        let mut line = TermLine::default();
+        line.feed_type("ls");
+        assert_eq!(line.blocked_with(" && rm -rf /\n"), "ls && rm -rf /");
+        assert_eq!(line.blocked_with("a\nrm -rf /\n"), "lsa ⏎ rm -rf /");
+        assert_eq!(line.enter(), "ls");
     }
 }
