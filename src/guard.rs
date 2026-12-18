@@ -650,11 +650,11 @@ mod tests {
         // The real transcript: ctrl+u after a half-typed command, then a
         // new one. The guard must show only what the terminal will run.
         let mut line = TermLine::default();
-        assert_eq!(line.feed_type("echo cancel-me > ~/dive-sandbox/b.txt"), None);
+        assert_eq!(line.feed_type("echo cancel-me > ~/sandbox/b.txt"), None);
         line.key("ctrl+u");
         assert_eq!(
-            line.feed_type("echo approve-me > ~/dive-sandbox/a.txt\n").as_deref(),
-            Some("echo approve-me > ~/dive-sandbox/a.txt")
+            line.feed_type("echo approve-me > ~/sandbox/a.txt\n").as_deref(),
+            Some("echo approve-me > ~/sandbox/a.txt")
         );
         assert_eq!(line.enter(), "");
         // ctrl+c and ctrl+d abandon the line the same way.
