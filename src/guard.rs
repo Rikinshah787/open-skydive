@@ -279,6 +279,25 @@ fn run_lines(line: &str, executed: &str) -> String {
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct TermLine {
     text: String,
+    /// Set when a key other than Enter or a plain printable one touched the
+    /// line (history recall, completion, ctrl+w, ...): the line may no
+    /// longer match what was typed, so the command shown says so.
+    edited: bool,
+}
+
+/// The note appended to a command whose line was edited with other keys:
+/// the text typed is no longer what the terminal will run.
+const EDITED_NOTE: &str = "(line edited with other keys; may differ)";
+
+/// The command to show for a line that may differ from what was typed: the
+/// text plus the note. An empty line still gets the note, alone: it may
+/// hold text from history or completion, so the guard must ask.
+fn edited_cmd(text: &str) -> String {
+    if text.is_empty() {
+        EDITED_NOTE.to_string()
+    } else {
+        format!("{text} {EDITED_NOTE}")
+    }
 }
 
 impl TermLine {
@@ -293,12 +312,52 @@ impl TermLine {
         };
         let old = std::mem::take(&mut self.text);
         self.text = text[end + 1..].to_string();
-        Some(run_lines(&old, &text[..=end]))
+        let edited = std::mem::take(&mut self.edited);
+        let cmd = run_lines(&old, &text[..=end]);
+        Some(if edited { edited_cmd(&cmd) } else { cmd })
     }
 
-    /// Enter: the line as it stands, which runs now. The line is empty after.
+    /// Enter: the line as it stands, which runs now. The line is empty
+    /// after, and so is any edit mark.
     pub fn enter(&mut self) -> String {
-        std::mem::take(&mut self.text)
+        let text = std::mem::take(&mut self.text);
+        let edited = std::mem::take(&mut self.edited);
+        if edited {
+            edited_cmd(&text)
+        } else {
+            text
+        }
+    }
+
+    /// Any key press that is not Enter: ctrl+u/c/d kill or abandon the
+    /// line, backspace removes its last char, a plain printable key (or
+    /// space) appends it, and anything else (arrows, tab, home, end,
+    /// ctrl+a, ctrl+w, alt+..., esc, delete, ...) leaves the text but
+    /// marks the line edited — it may now differ from what was typed.
+    pub fn key(&mut self, combo: &str) {
+        let n = normalise_combo(combo);
+        match n.as_str() {
+            "ctrl+u" | "ctrl+c" | "ctrl+d" => {
+                self.text.clear();
+                self.edited = false;
+            }
+            "backspace" => {
+                self.text.pop();
+            }
+            "space" => self.text.push(' '),
+            _ if n.chars().count() == 1 => {
+                if let Some(c) = n.chars().next() {
+                    self.text.push(c);
+                }
+            }
+            _ => self.edited = true,
+        }
+    }
+
+    /// Forget the line: a new task, or text typed somewhere else.
+    pub fn reset(&mut self) {
+        self.text.clear();
+        self.edited = false;
     }
 
     /// The command `text` would run if typed now: the line as it stands
@@ -584,5 +643,82 @@ mod tests {
         assert_eq!(line.blocked_with(" && rm -rf /\n"), "ls && rm -rf /");
         assert_eq!(line.blocked_with("a\nrm -rf /\n"), "lsa ⏎ rm -rf /");
         assert_eq!(line.enter(), "ls");
+    }
+
+    #[test]
+    fn ctrl_u_clears_the_line_it_was_typed_on() {
+        // The real transcript: ctrl+u after a half-typed command, then a
+        // new one. The guard must show only what the terminal will run.
+        let mut line = TermLine::default();
+        assert_eq!(line.feed_type("echo cancel-me > ~/dive-sandbox/b.txt"), None);
+        line.key("ctrl+u");
+        assert_eq!(
+            line.feed_type("echo approve-me > ~/dive-sandbox/a.txt\n").as_deref(),
+            Some("echo approve-me > ~/dive-sandbox/a.txt")
+        );
+        assert_eq!(line.enter(), "");
+        // ctrl+c and ctrl+d abandon the line the same way.
+        for kill in ["ctrl+c", "ctrl+d"] {
+            let mut line = TermLine::default();
+            line.feed_type("rm x");
+            line.key(kill);
+            assert_eq!(line.enter(), "", "{kill}");
+        }
+    }
+
+    #[test]
+    fn backspace_removes_one_char() {
+        let mut line = TermLine::default();
+        line.feed_type("ls -la");
+        line.key("backspace");
+        assert_eq!(line.enter(), "ls -l");
+        // Backspacing an empty line does nothing, and never marks it.
+        let mut line = TermLine::default();
+        line.key("backspace");
+        assert_eq!(line.enter(), "");
+    }
+
+    #[test]
+    fn plain_keys_append_their_char() {
+        let mut line = TermLine::default();
+        line.feed_type("ec");
+        line.key("h");
+        line.key("o");
+        line.key("space");
+        line.key("x");
+        line.key("/");
+        assert_eq!(line.enter(), "echo x/");
+    }
+
+    #[test]
+    fn other_keys_mark_the_line_as_may_differ() {
+        // An arrow: the line may now be something else entirely.
+        let mut line = TermLine::default();
+        line.feed_type("echo hi");
+        line.key("left");
+        assert_eq!(line.enter(), "echo hi (line edited with other keys; may differ)");
+        // A running feed_type is marked the same way.
+        let mut line = TermLine::default();
+        line.feed_type("echo hi");
+        line.key("tab");
+        assert_eq!(
+            line.feed_type("\n").as_deref(),
+            Some("echo hi (line edited with other keys; may differ)")
+        );
+        // The mark is spent with the run: the next Enter returns "".
+        assert_eq!(line.enter(), "");
+    }
+
+    #[test]
+    fn an_edited_empty_line_still_asks() {
+        // History recall or completion: the line may hold text never typed.
+        let mut line = TermLine::default();
+        line.key("up");
+        assert_eq!(line.enter(), "(line edited with other keys; may differ)");
+        // The mark is spent with the Enter: the next bare Enter runs nothing.
+        assert_eq!(line.enter(), "");
+        // A bare Enter on an empty, unedited line runs nothing, as before.
+        let mut line = TermLine::default();
+        assert_eq!(line.enter(), "");
     }
 }

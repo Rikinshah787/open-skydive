@@ -140,6 +140,9 @@ pub struct Agent {
     /// Enter: what the terminal guard checks when Enter (or a typed
     /// newline) runs it.
     term_line: guard::TermLine,
+    /// The terminal `term_line` belongs to: when a different terminal is
+    /// focused, the line is reset before it is touched again.
+    term_app: Option<String>,
     /// The terminal the agent opened itself (see `track_terminal`), for
     /// desktops the compositor can't be asked: what the terminal guard
     /// falls back to when `focused_class` is None. Kept across clicks;
@@ -266,6 +269,7 @@ pub fn spawn(shared: Arc<Shared>, feed: Arc<LiveFeed>, usage: Arc<Usage>) -> Sen
                 confirmed: false,
                 typed_at: None,
                 term_line: guard::TermLine::default(),
+                term_app: None,
                 opened_terminal: None,
             };
             agent.main_loop();
@@ -446,6 +450,7 @@ impl Agent {
         self.pending.clear();
         self.force_hermes = false;
         self.term_line = guard::TermLine::default();
+        self.term_app = None;
         self.opened_terminal = None;
         let save = self.shared.config.read().privacy.save_transcripts;
         self.transcript = Transcript::new(save);
@@ -1589,17 +1594,14 @@ impl Agent {
     /// (`track_terminal`) — and this action runs what is on its line
     /// (Enter, or typed text with a newline), the command is checked
     /// against `behavior.terminal_guard`. Also keeps `term_line`: text
-    /// typed into a terminal is part of the next command's line, and an
-    /// Enter (or a newline) empties it. Returns the verdict to apply and,
-    /// when the guard saw a command, its app and command for
-    /// `commands.jsonl`. A review or confirm from an earlier check keeps
-    /// its verdict, with the command appended to its reason.
+    /// typed into a terminal is part of the next command's line, any other
+    /// key may edit it, and an Enter (or a newline) empties it. Returns the
+    /// verdict to apply and, when the guard saw a command, its app and
+    /// command for `commands.jsonl`. A review or confirm from an earlier
+    /// check keeps its verdict, with the command appended to its reason.
     fn terminal_verdict(&mut self, planned: &tools::Planned, verdict: Verdict) -> (Verdict, Option<(String, String)>) {
         // Blocked text never reaches the terminal, so it never joins the line.
         if matches!(verdict, Verdict::Block(_)) {
-            return (verdict, None);
-        }
-        if !matches!(planned.action, Action::Type { .. }) && !guard::terminal_runs(&planned.action) {
             return (verdict, None);
         }
         // The focused terminal, when the desktop can be asked; else the
@@ -1610,18 +1612,39 @@ impl Agent {
             _ => None,
         };
         let Some(app) = app else {
+            // No terminal focused: typed text went elsewhere, so the line
+            // is no longer known.
+            if matches!(planned.action, Action::Type { .. }) {
+                self.term_line.reset();
+                self.term_app = None;
+            }
             return (verdict, None);
         };
-        let cmd = match &planned.action {
-            Action::Type { text } => self.term_line.feed_type(text),
-            Action::Key { .. } => Some(self.term_line.enter()),
-            _ => return (verdict, None),
-        };
-        let Some(cmd) = cmd else {
-            // Typed text without a newline: part of the next command's line.
-            return (verdict, None);
-        };
-        self.judge_terminal(&app, cmd, verdict)
+        // The line belongs to one terminal: a different one starts fresh.
+        if self.term_app.as_deref() != Some(app.as_str()) {
+            self.term_line.reset();
+            self.term_app = Some(app.clone());
+        }
+        match &planned.action {
+            Action::Type { text } => {
+                let Some(cmd) = self.term_line.feed_type(text) else {
+                    // Typed text without a newline: part of the next command's line.
+                    return (verdict, None);
+                };
+                self.judge_terminal(&app, cmd, verdict)
+            }
+            Action::Key { combo } => {
+                if !guard::terminal_runs(&planned.action) {
+                    // Any other key edits the line: it may no longer match
+                    // what was typed.
+                    self.term_line.key(combo);
+                    return (verdict, None);
+                }
+                let cmd = self.term_line.enter();
+                self.judge_terminal(&app, cmd, verdict)
+            }
+            _ => (verdict, None),
+        }
     }
 
     /// What `behavior.terminal_guard` says about running `cmd` in `app`. A
