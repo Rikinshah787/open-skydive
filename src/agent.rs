@@ -449,7 +449,8 @@ impl Agent {
         self.history.clear();
         self.pending.clear();
         self.force_hermes = false;
-        self.term_line = guard::TermLine::default();
+        // A new task: the line is not known, not known-empty.
+        self.term_line.reset();
         self.term_app = None;
         self.opened_terminal = None;
         let save = self.shared.config.read().privacy.save_transcripts;
@@ -1589,6 +1590,17 @@ impl Agent {
         }
     }
 
+    /// The terminal this action would type into: the focused app when it
+    /// is a terminal — or, where the desktop can't be asked (GNOME, KDE,
+    /// ...), the terminal the agent opened itself (`track_terminal`).
+    fn terminal_app(&self) -> Option<String> {
+        match crate::apps::focused_class().as_deref() {
+            Some(class) if guard::is_terminal(class) => Some(class.to_string()),
+            None => self.opened_terminal.clone(),
+            _ => None,
+        }
+    }
+
     /// The terminal guard: when the focused app is a terminal — or, where
     /// the desktop can't be asked, the terminal the agent opened itself
     /// (`track_terminal`) — and this action runs what is on its line
@@ -1604,14 +1616,7 @@ impl Agent {
         if matches!(verdict, Verdict::Block(_)) {
             return (verdict, None);
         }
-        // The focused terminal, when the desktop can be asked; else the
-        // terminal the agent opened itself (GNOME, KDE, ... can't be).
-        let app = match crate::apps::focused_class().as_deref() {
-            Some(class) if guard::is_terminal(class) => Some(class.to_string()),
-            None => self.opened_terminal.clone(),
-            _ => None,
-        };
-        let Some(app) = app else {
+        let Some(app) = self.terminal_app() else {
             // No terminal focused: typed text went elsewhere, so the line
             // is no longer known.
             if matches!(planned.action, Action::Type { .. }) {
@@ -1709,21 +1714,28 @@ impl Agent {
     /// the cancelled command cannot be run later by a stray Enter. Only
     /// sends when the terminal `app` is still the focused one (checked the
     /// same way `terminal_verdict` picks `app`), so the keys never go to
-    /// another program. Returns true when ctrl+u was sent.
+    /// another program. Returns true when ctrl+u was sent. A line with no
+    /// edits is known-empty again afterwards; an edited one stays unknown.
     fn clear_terminal_line(&mut self, app: &str) -> bool {
-        let focused = match crate::apps::focused_class().as_deref() {
-            Some(class) if guard::is_terminal(class) => Some(class.to_string()),
-            None => self.opened_terminal.clone(),
-            _ => None,
-        };
-        self.term_line.reset();
+        let focused = self.terminal_app();
         if focused.as_deref() != Some(app) {
+            // The keys would go to another program: the line is not known.
+            self.term_line.reset();
             return false;
         }
         let Ok(ctl) = self.ctl_mut() else {
+            self.term_line.reset();
             return false;
         };
-        ctl.key_combo("ctrl+u").is_ok()
+        if ctl.key_combo("ctrl+u").is_ok() {
+            // The line's own ctrl+u decides: a clean line stays known-empty,
+            // an edited one stays unknown (see `TermLine::key`).
+            self.term_line.key("ctrl+u");
+            true
+        } else {
+            self.term_line.reset();
+            false
+        }
     }
 
     /// Settings › Behavior › "Wait for my OK…". Off turns every check
@@ -1923,7 +1935,17 @@ impl Agent {
         }
         // The agent's own note of a terminal it opened, for desktops the
         // compositor can't be asked (see `track_terminal`).
-        self.opened_terminal = track_terminal(std::mem::take(&mut self.opened_terminal), &planned.action, result.is_ok());
+        let before = std::mem::take(&mut self.opened_terminal);
+        let opened = track_terminal(before.clone(), &planned.action, result.is_ok());
+        if opened.is_some() && opened != before {
+            // The agent just opened this terminal: its line is known empty
+            // and belongs to it, so `terminal_verdict` does not reset it
+            // again. A different terminal focused meanwhile resets the
+            // line there, as always: the known-empty line is this one's.
+            self.term_line = guard::TermLine::known_empty();
+            self.term_app = opened.clone();
+        }
+        self.opened_terminal = opened;
         if planned.action.is_input() {
             self.last_input_at = Some(Instant::now());
         }

@@ -242,14 +242,20 @@ pub fn is_terminal(app: &str) -> bool {
     TERMINAL_APPS.contains(&app.trim().to_lowercase().as_str())
 }
 
-/// Whether this action runs what is on a terminal's line: a plain Enter /
-/// Return / KP_Enter with no modifiers, or text carrying a newline, which
-/// sends the line.
+/// Whether this action runs what is on a terminal's line: Enter / Return /
+/// KP_Enter with any modifiers — most terminals send those as CR too — or
+/// ctrl+j / ctrl+m / ctrl+o (accept-line in bash and zsh), or text carrying
+/// a newline, which sends the line.
 pub fn terminal_runs(action: &Action) -> bool {
     match action {
         Action::Key { combo } => {
             let n = normalise_combo(combo);
-            n == "enter" || n == "return" || n == "kp_enter"
+            if n == "ctrl+j" || n == "ctrl+m" || n == "ctrl+o" {
+                return true;
+            }
+            // The last key is what the terminal receives: shift+enter,
+            // ctrl+enter and the rest send CR too.
+            n.rsplit('+').next().is_some_and(|k| k == "enter" || k == "return" || k == "kp_enter")
         }
         Action::Type { text } => text.contains(['\n', '\r']),
         _ => false,
@@ -329,17 +335,32 @@ impl TermLine {
         }
     }
 
-    /// Any key press that is not Enter: ctrl+u/c/d kill or abandon the
-    /// line, backspace removes its last char, a plain printable key (or
-    /// space) appends it, and anything else (arrows, tab, home, end,
-    /// ctrl+a, ctrl+w, alt+..., esc, delete, ...) leaves the text but
-    /// marks the line edited — it may now differ from what was typed.
+    /// Any key press that is not Enter: ctrl+c abandons the line, ctrl+u
+    /// kills from the cursor, ctrl+d is ignored by bash, backspace removes
+    /// the last char, a plain printable key (or space) appends it, and
+    /// anything else (arrows, tab, home, end, ctrl+a, ctrl+w, alt+...,
+    /// esc, delete, ...) leaves the text but marks the line edited — it
+    /// may now differ from what was typed.
     pub fn key(&mut self, combo: &str) {
         let n = normalise_combo(combo);
         match n.as_str() {
-            "ctrl+u" | "ctrl+c" | "ctrl+d" => {
+            "ctrl+c" => {
+                // Abandons the whole line: clean and empty.
                 self.text.clear();
                 self.edited = false;
+            }
+            "ctrl+u" => {
+                // Kills only what is left of the cursor: on a clean line
+                // that is everything and the line stays known-empty; on
+                // an edited one the cursor may have been anywhere, so
+                // the line stays unknown.
+                self.text.clear();
+            }
+            "ctrl+d" => {
+                // Bash ignores it on a non-empty line (an empty line
+                // exits the shell): the text stays, the line is no
+                // longer known.
+                self.edited = true;
             }
             "backspace" => {
                 self.text.pop();
@@ -354,10 +375,19 @@ impl TermLine {
         }
     }
 
-    /// Forget the line: a new task, or text typed somewhere else.
+    /// Forget the line: a new task, or text typed somewhere else. What
+    /// comes back is empty but not known — the terminal may still hold
+    /// something — so a following Enter shows the note instead of running
+    /// unchecked.
     pub fn reset(&mut self) {
         self.text.clear();
-        self.edited = false;
+        self.edited = true;
+    }
+
+    /// A line known empty: one the agent just opened, or a clean ctrl+u
+    /// on a line with no edits. A bare Enter on it runs nothing.
+    pub fn known_empty() -> Self {
+        Self { text: String::new(), edited: false }
     }
 
     /// The command `text` would run if typed now: the line as it stands
@@ -569,17 +599,29 @@ mod tests {
     }
 
     #[test]
-    fn a_plain_enter_or_newline_runs_the_line() {
+    fn enter_with_any_modifiers_or_newline_runs_the_line() {
         let key = |c: &str| Action::Key { combo: c.into() };
         assert!(terminal_runs(&key("enter")));
         assert!(terminal_runs(&key("Enter")));
         assert!(terminal_runs(&key("return")));
         assert!(terminal_runs(&key("Return")));
         assert!(terminal_runs(&key("KP_Enter")));
-        assert!(!terminal_runs(&key("shift+enter")));
-        assert!(!terminal_runs(&key("cmd+return")));
-        assert!(!terminal_runs(&key("ctrl+enter")));
+        // Most terminals send a modified Enter as CR too.
+        assert!(terminal_runs(&key("shift+enter")));
+        assert!(terminal_runs(&key("cmd+return")));
+        assert!(terminal_runs(&key("ctrl+enter")));
+        assert!(terminal_runs(&key("alt+return")));
+        assert!(terminal_runs(&key("cmd+shift+kp_enter")));
+        // accept-line in bash and zsh.
+        assert!(terminal_runs(&key("ctrl+j")));
+        assert!(terminal_runs(&key("ctrl+m")));
+        assert!(terminal_runs(&key("ctrl+o")));
+        // Other keys never run the line.
+        assert!(!terminal_runs(&key("ctrl+a")));
         assert!(!terminal_runs(&key("tab")));
+        assert!(!terminal_runs(&key("j")));
+        assert!(!terminal_runs(&key("ctrl+c")));
+        // Enter typed as text without a newline is handled elsewhere.
         assert!(terminal_runs(&Action::Type { text: "ls\n".into() }));
         assert!(terminal_runs(&Action::Type { text: "ls\r".into() }));
         assert!(!terminal_runs(&Action::Type { text: "ls".into() }));
@@ -657,13 +699,11 @@ mod tests {
             Some("echo approve-me > ~/sandbox/a.txt")
         );
         assert_eq!(line.enter(), "");
-        // ctrl+c and ctrl+d abandon the line the same way.
-        for kill in ["ctrl+c", "ctrl+d"] {
-            let mut line = TermLine::default();
-            line.feed_type("rm x");
-            line.key(kill);
-            assert_eq!(line.enter(), "", "{kill}");
-        }
+        // ctrl+c abandons the line: clean and empty.
+        let mut line = TermLine::default();
+        line.feed_type("rm x");
+        line.key("ctrl+c");
+        assert_eq!(line.enter(), "");
     }
 
     #[test]
@@ -717,8 +757,70 @@ mod tests {
         assert_eq!(line.enter(), "(line edited with other keys; may differ)");
         // The mark is spent with the Enter: the next bare Enter runs nothing.
         assert_eq!(line.enter(), "");
-        // A bare Enter on an empty, unedited line runs nothing, as before.
-        let mut line = TermLine::default();
+        // A bare Enter on a known-empty line runs nothing, as before.
+        let mut line = TermLine::known_empty();
         assert_eq!(line.enter(), "");
+    }
+
+    #[test]
+    fn ctrl_d_marks_the_line_it_was_typed_on() {
+        // Bash ignores ctrl+d on a non-empty line: the text is still
+        // there, but the line is no longer known.
+        let mut line = TermLine::default();
+        line.feed_type("rm x");
+        line.key("ctrl+d");
+        assert_eq!(line.enter(), "rm x (line edited with other keys; may differ)");
+    }
+
+    #[test]
+    fn ctrl_u_after_a_moved_cursor_leaves_the_line_unknown() {
+        // ctrl+u kills only what is left of the cursor: after a key that
+        // may have moved it, the line is no longer known.
+        let mut line = TermLine::default();
+        line.feed_type("rm x");
+        line.key("left");
+        line.key("ctrl+u");
+        assert_eq!(line.enter(), "(line edited with other keys; may differ)");
+    }
+
+    #[test]
+    fn ctrl_u_on_a_clean_line_makes_it_known_empty() {
+        // No edits: ctrl+u gives a clean, known, empty line.
+        let mut line = TermLine::default();
+        line.feed_type("ls");
+        line.key("ctrl+u");
+        assert_eq!(line.enter(), "");
+    }
+
+    #[test]
+    fn a_reset_line_is_not_known_empty() {
+        // A new task, or text typed elsewhere: the terminal may still
+        // hold something, so an Enter says so instead of running
+        // unchecked.
+        let mut line = TermLine::default();
+        line.feed_type("ls");
+        line.reset();
+        assert_eq!(line.enter(), "(line edited with other keys; may differ)");
+    }
+
+    #[test]
+    fn a_known_empty_line_runs_nothing() {
+        let mut line = TermLine::known_empty();
+        assert_eq!(line.enter(), "");
+        // It stays known until a key touches it.
+        line.key("x");
+        assert_eq!(line.enter(), "x");
+    }
+
+    #[test]
+    fn ctrl_j_runs_what_is_on_the_line() {
+        // accept-line in bash and zsh: the text typed stays on the line
+        // and ctrl+j runs it.
+        let mut line = TermLine::default();
+        assert_eq!(line.feed_type("ls"), None);
+        assert!(terminal_runs(&Action::Key { combo: "ctrl+j".into() }));
+        assert!(terminal_runs(&Action::Key { combo: "ctrl+m".into() }));
+        assert!(terminal_runs(&Action::Key { combo: "ctrl+o".into() }));
+        assert_eq!(line.enter(), "ls");
     }
 }

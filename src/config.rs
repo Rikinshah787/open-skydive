@@ -343,18 +343,20 @@ impl MouseSpeed {
 /// What the guard does with a command about to run in a terminal. Covered
 /// where the focused window can be told — Hyprland and Sway ask the
 /// compositor, macOS the system — and elsewhere for the terminals the
-/// agent opened itself (see `track_terminal` in `agent`). With
+/// agent opened itself (see `track_terminal` in `agent`). Off unless the
+/// user turns it on; it works on macOS too. With
 /// `behavior.confirm_sends` off, `confirm` counts down like `review`: the
 /// review only waits for an explicit OK while `confirm_sends` is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TerminalGuard {
     /// Wait for an explicit OK, showing the command.
-    #[default]
     Confirm,
     /// Pause with a countdown, showing the command.
     Review,
-    /// Run terminal commands without checking.
+    /// Run terminal commands without checking. The default: the guard is
+    /// opt-in.
+    #[default]
     Off,
 }
 
@@ -371,7 +373,7 @@ pub struct BehaviorConfig {
     pub confirm_sends: bool,
     /// Commands run in a terminal (typed into a terminal window, then
     /// Enter): wait for an OK showing the command, pause with a countdown,
-    /// or don't check.
+    /// or don't check. Off by default; works on macOS too.
     pub terminal_guard: TerminalGuard,
     pub max_turns: u32,
     /// Opens the bar, or stops a running session.
@@ -407,7 +409,7 @@ impl Default for BehaviorConfig {
             mouse_speed: MouseSpeed::Normal,
             review_seconds: 3.0,
             confirm_sends: true,
-            terminal_guard: TerminalGuard::Confirm,
+            terminal_guard: TerminalGuard::Off,
             max_turns: 200,
             hotkey: "cmd+shift+space".into(),
             open_chat_on_launch: true,
@@ -461,7 +463,10 @@ pub struct PrivacyConfig {
     /// Private mode: frames sent to models show only the app in front (and
     /// the menu bar); other apps' windows are blacked out.
     pub private_mode: bool,
-    /// Keep commands.jsonl: every command run in a terminal and what happened to it.
+    /// A development and testing tool, set by hand in config.toml
+    /// (`[privacy] log_commands = true`): keep commands.jsonl, every command
+    /// run in a terminal and what happened to it. Off by default; the file
+    /// is readable only by its owner.
     pub log_commands: bool,
 }
 
@@ -470,7 +475,7 @@ impl Default for PrivacyConfig {
         Self {
             save_transcripts: true,
             private_mode: false,
-            log_commands: true,
+            log_commands: false,
         }
     }
 }
@@ -851,8 +856,8 @@ mod tests {
         // existed: the new keys are missing, the defaults stand.
         let text = "[model]\nname = \"hermes4\"\n\n[behavior]\nspeed = \"default\"\nconfirm_sends = true\n\n[privacy]\nsave_transcripts = true\n";
         let cfg: Config = toml::from_str(text).unwrap();
-        assert_eq!(cfg.behavior.terminal_guard, TerminalGuard::Confirm);
-        assert!(cfg.privacy.log_commands);
+        assert_eq!(cfg.behavior.terminal_guard, TerminalGuard::Off);
+        assert!(!cfg.privacy.log_commands);
         assert!(cfg.behavior.confirm_sends);
     }
 

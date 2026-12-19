@@ -46,7 +46,20 @@ fn record_at(p: &Path, e: &Entry) {
         Ok(l) => l,
         Err(err) => return log::warn!("commands: {err}"),
     };
-    let r = std::fs::OpenOptions::new().create(true).append(true).open(p).and_then(|mut f| writeln!(f, "{line}"));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        // The log can hold sensitive commands: only the owner may read it.
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        opts.mode(0o600);
+        if let Ok(m) = std::fs::metadata(p)
+            && m.permissions().mode() & 0o077 != 0
+        {
+            let _ = std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    let r = opts.open(p).and_then(|mut f| writeln!(f, "{line}"));
     if let Err(err) = r {
         log::warn!("commands: can't write {}: {err}", p.display());
     }
@@ -71,6 +84,24 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(serde_json::from_str::<Entry>(lines[0]).unwrap(), first);
         assert_eq!(serde_json::from_str::<Entry>(lines[1]).unwrap(), second);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_log_file_is_only_readable_by_its_owner() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("osk-commands-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let e = Entry { at: 1700000000.0, app: "kitty".into(), command: "ls".into(), outcome: "allowed".into() };
+        let fresh = dir.join("commands.jsonl");
+        record_at(&fresh, &e);
+        assert_eq!(std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777, 0o600);
+        let loose = dir.join("loose.jsonl");
+        std::fs::write(&loose, "").unwrap();
+        std::fs::set_permissions(&loose, std::fs::Permissions::from_mode(0o644)).unwrap();
+        record_at(&loose, &e);
+        assert_eq!(std::fs::metadata(&loose).unwrap().permissions().mode() & 0o777, 0o600);
         std::fs::remove_dir_all(dir).ok();
     }
 }
