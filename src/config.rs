@@ -215,11 +215,12 @@ pub struct VoiceConfig {
     /// Manage Voices). With the API engine, e.g. "alloy" or "nova".
     pub tts_voice: Option<String>,
     /// Who speaks: `system` (macOS `say`, Linux `espeak`, Windows SAPI) or
-    /// `api`, an OpenAI-compatible `/audio/speech` server (OpenAI,
-    /// Kokoro-FastAPI, LocalAI, ...).
+    /// `api`, an OpenAI-compatible `/audio/speech` server (Kokoro-FastAPI,
+    /// LocalAI, ...). OpenAI's own speech models shut down on 6 Jan 2027.
     #[serde(default = "system_engine")]
     pub tts_engine: SpeechEngine,
-    /// Server for the API engine; defaults to `base_url`.
+    /// Server for the API engine; defaults to `base_url` unless that is
+    /// OpenAI (see [`VoiceConfig::tts_url`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tts_base_url: Option<String>,
     pub tts_model: String,
@@ -243,7 +244,7 @@ impl Default for VoiceConfig {
             api_key_env: "OPENAI_API_KEY".into(),
             api_key: None,
             api_key_file: None,
-            model: "whisper-1".into(),
+            model: OPENAI_TRANSCRIBE_MODEL.into(),
             language: None,
             early_start: true,
             pause_seconds: 0.7,
@@ -252,14 +253,57 @@ impl Default for VoiceConfig {
             tts_voice: None,
             tts_engine: SpeechEngine::System,
             tts_base_url: None,
-            tts_model: "gpt-4o-mini-tts".into(),
+            tts_model: DEFAULT_TTS_MODEL.into(),
             tts_api_key_env: None,
             tts_api_key_file: None,
         }
     }
 }
 
+/// OpenAI's model for recorded speech. It takes `languages`, not `language`.
+pub const OPENAI_TRANSCRIBE_MODEL: &str = "gpt-transcribe";
+/// The model name Kokoro-FastAPI answers to.
+pub const DEFAULT_TTS_MODEL: &str = "kokoro";
+/// OpenAI transcription models that shut down on 26 Feb 2027.
+const RETIRED_TRANSCRIBE: [&str; 3] = ["whisper-1", "gpt-4o-transcribe", "gpt-4o-mini-transcribe"];
+
+/// Whether `url` is OpenAI's own API, not a compatible server.
+pub fn is_openai(url: &str) -> bool {
+    reqwest::Url::parse(url.trim()).is_ok_and(|u| u.host_str() == Some("api.openai.com"))
+}
+
+/// OpenAI's `/audio/speech` models, all shut down on 6 Jan 2027. OpenAI has
+/// no model that replaces them on that endpoint.
+fn openai_speech_model(model: &str) -> bool {
+    let m = model.trim();
+    m.starts_with("gpt-4o-mini-tts") || m.starts_with("tts-1")
+}
+
 impl VoiceConfig {
+    /// Where the API engine sends text to be spoken: its own URL, or the
+    /// transcription server. OpenAI is only inherited for one of its own
+    /// speech models, so other setups don't send it replies it can't speak.
+    pub fn tts_url(&self) -> Option<String> {
+        if let Some(u) = self.tts_base_url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+            return Some(u.to_string());
+        }
+        (!is_openai(&self.base_url) || openai_speech_model(&self.tts_model)).then(|| self.base_url.clone())
+    }
+
+    /// Settings are saved in full, so config files still name the models
+    /// that were the defaults. Swap the ones OpenAI is shutting down. The
+    /// same names on another server (LocalAI serves a `whisper-1`) stay.
+    fn replace_retired_models(&mut self) {
+        if is_openai(&self.base_url) && RETIRED_TRANSCRIBE.contains(&self.model.trim()) {
+            log::info!("voice: {} is being shut down, using {OPENAI_TRANSCRIBE_MODEL}", self.model);
+            self.model = OPENAI_TRANSCRIBE_MODEL.into();
+        }
+        // Never used: only the old default, saved along with everything else.
+        if self.tts_engine == SpeechEngine::System && openai_speech_model(&self.tts_model) {
+            self.tts_model = DEFAULT_TTS_MODEL.into();
+        }
+    }
+
     pub fn api_key(&self) -> Option<String> {
         key_from(&self.api_key, &self.api_key_env, &self.api_key_file)
     }
@@ -732,8 +776,20 @@ impl Config {
             }
             cfg
         };
+        cfg.replace_retired_models();
         cfg.apply_env();
         Ok(cfg)
+    }
+
+    /// Move settings saved with a model that is being shut down to its
+    /// replacement.
+    fn replace_retired_models(&mut self) {
+        self.voice.replace_retired_models();
+        let r = &mut self.realtime;
+        if r.provider == RealtimeProvider::OpenAi && r.model.as_deref().map(str::trim) == Some("gpt-realtime") {
+            log::info!("realtime: gpt-realtime is being shut down, using the default model");
+            r.model = None;
+        }
     }
 
     pub fn save(&self) -> Result<()> {
@@ -875,6 +931,48 @@ mod tests {
         }
         let cfg: Config = toml::from_str("[privacy]\nlog_commands = false\n").unwrap();
         assert!(!cfg.privacy.log_commands);
+    }
+
+    #[test]
+    fn saved_openai_models_that_are_shutting_down_are_replaced() {
+        let load = |text: &str| {
+            let mut c: Config = toml::from_str(text).unwrap();
+            c.replace_retired_models();
+            c
+        };
+        // What every config file saved before this looks like.
+        let c = load(
+            "[voice]\nbase_url = \"https://api.openai.com/v1\"\nmodel = \"whisper-1\"\n\
+             tts_engine = \"system\"\ntts_model = \"gpt-4o-mini-tts\"\n\
+             [realtime]\nprovider = \"openai\"\nmodel = \"gpt-realtime\"\n",
+        );
+        assert_eq!(c.voice.model, "gpt-transcribe");
+        assert_eq!(c.voice.tts_model, "kokoro");
+        assert_eq!(c.realtime.model, None);
+        // The same names on another server are that server's own models.
+        let c = load("[voice]\nbase_url = \"http://localhost:8080/v1\"\nmodel = \"whisper-1\"\n");
+        assert_eq!(c.voice.model, "whisper-1");
+        // An OpenAI voice in use keeps working until OpenAI turns it off.
+        let c = load("[voice]\ntts_engine = \"api\"\ntts_model = \"gpt-4o-mini-tts\"\n");
+        assert_eq!(c.voice.tts_model, "gpt-4o-mini-tts");
+        assert_eq!(c.voice.tts_url().as_deref(), Some("https://api.openai.com/v1"));
+    }
+
+    #[test]
+    fn the_speech_server_is_not_openai_by_default() {
+        let mut v = VoiceConfig { tts_engine: SpeechEngine::Api, ..VoiceConfig::default() };
+        assert!(is_openai(&v.base_url));
+        assert_eq!(v.tts_url(), None);
+        v.tts_base_url = Some("  ".into());
+        assert_eq!(v.tts_url(), None);
+        v.tts_base_url = Some("http://localhost:8880/v1".into());
+        assert_eq!(v.tts_url().as_deref(), Some("http://localhost:8880/v1"));
+        // One server for both, as before.
+        v.tts_base_url = None;
+        v.base_url = "http://localhost:8080/v1".into();
+        assert_eq!(v.tts_url().as_deref(), Some("http://localhost:8080/v1"));
+        assert!(!is_openai("https://api.openai.com.example.org/v1"));
+        assert!(!is_openai("https://api.groq.com/openai/v1"));
     }
 
     #[test]

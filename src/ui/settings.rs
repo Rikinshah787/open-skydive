@@ -318,7 +318,7 @@ impl SettingsPage {
                     text(ui, &mut v.base_url, "https://api.openai.com/v1", f32::INFINITY);
                 });
                 row(ui, pal, "Model", |ui| {
-                    text(ui, &mut v.model, "whisper-1", 260.0);
+                    text(ui, &mut v.model, crate::config::OPENAI_TRANSCRIBE_MODEL, 260.0);
                 });
                 row(ui, pal, "Key variable", |ui| {
                     text(ui, &mut v.api_key_env, "OPENAI_API_KEY", 260.0);
@@ -351,13 +351,13 @@ impl SettingsPage {
                         &mut v.tts_engine,
                         &[
                             (SpeechEngine::System, "On this Mac", "System voices, on the device. No key."),
-                            (SpeechEngine::Api, "Server", "An OpenAI-compatible /audio/speech server (OpenAI, Kokoro-FastAPI, LocalAI)"),
+                            (SpeechEngine::Api, "Server", "An OpenAI-compatible /audio/speech server (Kokoro-FastAPI, LocalAI)"),
                         ],
                     );
                 });
                 let api = v.tts_engine == SpeechEngine::Api;
                 row(ui, pal, "Reply voice", |ui| {
-                    let hint = if api { "alloy, nova, af_heart…" } else { "Best installed (e.g. Zoe (Premium))" };
+                    let hint = if api { "af_heart, alloy…" } else { "Best installed (e.g. Zoe (Premium))" };
                     opt_text(ui, &mut v.tts_voice, hint, 260.0);
                     if ui.button("Test").clicked() {
                         crate::speech::speak(
@@ -368,10 +368,27 @@ impl SettingsPage {
                 });
                 if api {
                     row(ui, pal, "Server URL", |ui| {
-                        opt_text(ui, &mut v.tts_base_url, "Same as speech to text", f32::INFINITY);
+                        let hint = if crate::config::is_openai(&v.base_url) {
+                            "http://localhost:8880/v1"
+                        } else {
+                            "Same as speech to text"
+                        };
+                        opt_text(ui, &mut v.tts_base_url, hint, f32::INFINITY);
                     });
+                    if v.tts_url().is_some_and(|u| crate::config::is_openai(&u)) {
+                        row(ui, pal, "", |ui| {
+                            ui.label(
+                                RichText::new(
+                                    "OpenAI shuts down its speech models on January 6, 2027. Use another server, \
+                                     or the voices on this computer.",
+                                )
+                                .size(12.0)
+                                .color(pal.muted),
+                            );
+                        });
+                    }
                     row(ui, pal, "Model", |ui| {
-                        text(ui, &mut v.tts_model, "gpt-4o-mini-tts", 260.0);
+                        text(ui, &mut v.tts_model, crate::config::DEFAULT_TTS_MODEL, 260.0);
                     });
                     row(ui, pal, "Key file", |ui| {
                         opt_text(ui, &mut v.tts_api_key_file, "Same key as speech to text", f32::INFINITY);
