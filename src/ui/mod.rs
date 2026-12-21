@@ -1041,16 +1041,14 @@ impl App {
             .inner_margin(Margin::symmetric(12, 10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                ui.label(RichText::new("Review before Open Skydive continues").strong().size(13.5));
+                ui.add(egui::Label::new(RichText::new(&r.reason).size(13.0).color(pal.text)).wrap());
                 ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new("Review before Open Skydive continues").strong().size(13.5));
-                        ui.label(RichText::new(&r.reason).size(13.0).color(pal.text));
-                        ui.label(
-                            RichText::new(format!("{} · Esc Esc to stop", r.hint()))
-                                .size(12.0)
-                                .color(pal.muted),
-                        );
-                    });
+                    ui.label(
+                        RichText::new(format!("{} · Esc Esc to stop", r.hint()))
+                            .size(12.0)
+                            .color(pal.muted),
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if pill(ui, pal, r.go(), true).clicked() {
                             self.send(AgentCmd::ApproveReview);

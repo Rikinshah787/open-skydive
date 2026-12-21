@@ -7,7 +7,7 @@ use super::theme::{body, Palette};
 use super::{host_of, open_path, pill, section, segmented};
 use crate::config::{
     parse_hex_color, to_hex_color, CoordinateSpace, Config, McpServerConfig, ModelConfig, MouseSpeed, Provider,
-    PhoneAccess, RealtimeProvider, SpeechEngine, SpeedTier, ToolProtocol,
+    PhoneAccess, RealtimeProvider, SpeechEngine, SpeedTier, TerminalGuard, ToolProtocol,
 };
 use crate::mcp::{self, ServerStatus};
 use crate::shared::Shared;
@@ -594,6 +594,18 @@ impl SettingsPage {
                 ui.checkbox(&mut b.confirm_sends, "Wait for my OK before it sends, posts, pays or deletes").on_hover_text(
                     "Clicking Send, Post, Reply after typing, Buy or Delete, and pressing Return in a message box, \
                      wait until you approve (Approve, say \"go ahead\", or the phone). Off: a countdown instead.",
+                );
+            });
+            row(ui, pal, "Terminal commands", |ui| {
+                segmented(
+                    ui,
+                    pal,
+                    &mut b.terminal_guard,
+                    &[
+                        (TerminalGuard::Off, "Off", "Run commands without showing them first"),
+                        (TerminalGuard::Review, "Countdown", "Show each command with the review countdown"),
+                        (TerminalGuard::Confirm, "Wait for OK", "Show each command and wait for your OK"),
+                    ],
                 );
             });
             row(ui, pal, "Max steps per task", |ui| {
