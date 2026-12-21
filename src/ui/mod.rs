@@ -367,6 +367,10 @@ impl eframe::App for App {
                 self.screen = m;
             }
 
+        if let Some(why) = crate::speech::take_notice() {
+            self.shared.push_feed(FeedKind::Error, why);
+        }
+
         let compact = self.is_compact();
         if !compact {
             self.open = true;
