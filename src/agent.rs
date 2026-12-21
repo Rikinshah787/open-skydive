@@ -1652,33 +1652,13 @@ impl Agent {
         }
     }
 
-    /// What `behavior.terminal_guard` says about running `cmd` in `app`. A
-    /// bare Enter (nothing on the line) runs nothing; the verdict stands.
-    /// What is shown names the app and the whole command (lines joined
-    /// with " ⏎ "), cut off at 300 characters. A review or confirm from an
-    /// earlier check keeps its verdict, with the command appended to its
-    /// reason, so the user sees which command it is.
+    fn terminal_guard(&self) -> crate::config::TerminalGuard {
+        self.shared.config.read().behavior.terminal_guard
+    }
+
+    /// See [`judge_command`].
     fn judge_terminal(&self, app: &str, cmd: String, verdict: Verdict) -> (Verdict, Option<(String, String)>) {
-        if cmd.trim().is_empty() {
-            return (verdict, None);
-        }
-        let term = Some((app.to_string(), cmd.clone()));
-        let shown = crate::tools::ellipsize(&cmd, 300);
-        let setting = match verdict {
-            Verdict::Review(reason) => {
-                return (Verdict::Review(format!("{reason} — run in {app}: {shown}")), term);
-            }
-            Verdict::Confirm(reason) => {
-                return (Verdict::Confirm(format!("{reason} — run in {app}: {shown}")), term);
-            }
-            Verdict::Block(_) => return (verdict, None),
-            Verdict::Allow => self.shared.config.read().behavior.terminal_guard,
-        };
-        match setting {
-            crate::config::TerminalGuard::Confirm => (Verdict::Confirm(format!("Run in {app}: {shown}")), term),
-            crate::config::TerminalGuard::Review => (Verdict::Review(format!("Run in {app}: {shown}")), term),
-            crate::config::TerminalGuard::Off => (Verdict::Allow, term),
-        }
+        judge_command(self.terminal_guard(), app, cmd, verdict)
     }
 
     /// A command blocked while a terminal is focused: the guard saw it, it
@@ -1855,7 +1835,11 @@ impl Agent {
                     self.log("review", &format!("cancelled: {reason}"));
                     if let Some((app, cmd)) = term {
                         self.terminal_outcome(&app, &cmd, "cancelled");
-                        if self.clear_terminal_line(&app) {
+                        if self.terminal_guard() == crate::config::TerminalGuard::Off {
+                            // Off sends no keys of its own. The command is
+                            // still on the line, so the line is not known.
+                            self.term_line.reset();
+                        } else if self.clear_terminal_line(&app) {
                             return (
                                 "The user cancelled this action during review, and the command was cleared from the terminal's line. Do not retry it unless they ask.".into(),
                                 After::Continue,
@@ -2656,6 +2640,34 @@ impl Agent {
     }
 }
 
+/// What `behavior.terminal_guard` says about running `cmd` in `app`, and the
+/// app and command for `commands.jsonl`. A bare Enter (nothing on the line)
+/// runs nothing; the verdict stands. With the guard off the verdict stands
+/// too, whichever check it came from. What is shown names the app and the
+/// whole command (lines joined with " ⏎ "), cut off at 300 characters. A
+/// review or confirm from an earlier check keeps its verdict, with the
+/// command appended to its reason, so the user sees which command it is.
+fn judge_command(
+    guard: crate::config::TerminalGuard,
+    app: &str,
+    cmd: String,
+    verdict: Verdict,
+) -> (Verdict, Option<(String, String)>) {
+    use crate::config::TerminalGuard;
+    if cmd.trim().is_empty() || matches!(verdict, Verdict::Block(_)) {
+        return (verdict, None);
+    }
+    let shown = crate::tools::ellipsize(&cmd, 300);
+    let verdict = match (guard, verdict) {
+        (TerminalGuard::Off, v) => v,
+        (_, Verdict::Review(reason)) => Verdict::Review(format!("{reason} — run in {app}: {shown}")),
+        (_, Verdict::Confirm(reason)) => Verdict::Confirm(format!("{reason} — run in {app}: {shown}")),
+        (TerminalGuard::Confirm, _) => Verdict::Confirm(format!("Run in {app}: {shown}")),
+        (TerminalGuard::Review, _) => Verdict::Review(format!("Run in {app}: {shown}")),
+    };
+    (verdict, Some((app.to_string(), cmd)))
+}
+
 /// The agent's own note of the terminal it opened, for desktops the
 /// compositor can't be asked (`apps::focused_class` is None there): what
 /// the terminal guard falls back to. Set when an OpenApp of a terminal ran
@@ -3204,8 +3216,37 @@ mod guide_tests {
 
 #[cfg(test)]
 mod track_tests {
-    use super::track_terminal;
+    use super::{judge_command, track_terminal};
+    use crate::config::TerminalGuard;
+    use crate::guard::Verdict;
     use crate::tools::Action;
+
+    #[test]
+    fn the_guard_off_leaves_every_verdict_alone() {
+        let judge = |g, v| judge_command(g, "terminal", "sudo ls".into(), v);
+        let seen = Some(("terminal".to_string(), "sudo ls".to_string()));
+        // Off: other checks' verdicts come back word for word. The command
+        // is still returned, for `log_commands`.
+        for v in [Verdict::Allow, Verdict::Review("Admin".into()), Verdict::Confirm("Admin".into())] {
+            assert_eq!(judge(TerminalGuard::Off, v.clone()), (v, seen.clone()));
+        }
+        // On: they keep their kind and name the command.
+        for g in [TerminalGuard::Review, TerminalGuard::Confirm] {
+            assert_eq!(
+                judge(g, Verdict::Review("Admin".into())),
+                (Verdict::Review("Admin — run in terminal: sudo ls".into()), seen.clone())
+            );
+            assert_eq!(
+                judge(g, Verdict::Confirm("Admin".into())),
+                (Verdict::Confirm("Admin — run in terminal: sudo ls".into()), seen.clone())
+            );
+        }
+        assert_eq!(judge(TerminalGuard::Review, Verdict::Allow).0, Verdict::Review("Run in terminal: sudo ls".into()));
+        assert_eq!(judge(TerminalGuard::Confirm, Verdict::Allow).0, Verdict::Confirm("Run in terminal: sudo ls".into()));
+        // Blocked, or nothing on the line: nothing to guard or log.
+        assert_eq!(judge(TerminalGuard::Confirm, Verdict::Block("no".into())), (Verdict::Block("no".into()), None));
+        assert_eq!(judge_command(TerminalGuard::Confirm, "terminal", " ".into(), Verdict::Allow), (Verdict::Allow, None));
+    }
 
     #[test]
     fn the_terminal_the_agent_opened_is_tracked() {
