@@ -25,7 +25,7 @@ use evdev::{
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
@@ -33,17 +33,26 @@ use std::time::{Duration, Instant, SystemTime};
 /// The directory the kernel puts the input device nodes in.
 const INPUT_DIR: &str = "/dev/input";
 /// How long the motion window is: a deliberate nudge produces many motion
-/// batches within this time; a single stray event does not.
+/// batches within this time whose net displacement adds up; a single stray
+/// event, or jitter that cancels out, does not.
 const MOTION_WINDOW: Duration = Duration::from_millis(150);
 /// How many motion batches within [`MOTION_WINDOW`] count as a takeover: a
-/// deliberate nudge produces many batches within that time; a single stray
-/// event does not.
+/// deliberate nudge produces many batches whose net displacement exceeds the
+/// threshold within that time; a single stray event does not.
 const MOTION_BATCHES: usize = 3;
 /// How long a touch may last and still be a tap: BTN_TOUCH down and up
 /// within this time counts, a palm resting longer does not.
 const TAP_WINDOW: Duration = Duration::from_millis(300);
 /// How often the scan thread looks for newly plugged (or replugged) devices.
 const RESCAN: Duration = Duration::from_secs(2);
+/// The ABS_MT_TOOL_TYPE value that marks a contact as a palm rather than a
+/// finger: a palm resting on the pad is not a contact the user is pointing
+/// with.
+const MT_TOOL_PALM: i32 = 2;
+/// The tracking id given to a contact the reader adopted mid-contact: the
+/// kernel never issues it, it only makes the contact count as down until a
+/// real tracking id replaces it.
+const ADOPTED_TRACKING_ID: i32 = -2;
 /// Hands out the ids that key each reader's held keys in [`State::held_by`].
 static READER_IDS: AtomicU64 = AtomicU64::new(0);
 
@@ -160,22 +169,26 @@ enum Decision {
 struct Batch {
     /// When the SYN_REPORT that closed it arrived.
     at: Instant,
-    /// How far it moved, in takeover distances: for a relative pointer the
-    /// raw |REL_X| + |REL_Y| sum; for an absolute one, each axis's change
-    /// divided by that axis's threshold (see [`axis_threshold`]).
-    distance: f64,
+    /// The batch's signed displacement on X, in takeover units: for a
+    /// relative pointer the raw REL_X sum; for an absolute one, the signed
+    /// change divided by the axis's threshold (see [`axis_threshold`]).
+    dx: f64,
+    /// The batch's signed displacement on Y, in takeover units.
+    dy: f64,
 }
 
 /// How a device's motion is measured.
 #[derive(Clone, Copy)]
 enum MotionMode {
-    /// REL_X/REL_Y in raw units: the window's sum must exceed
-    /// [`TAKEOVER_DISTANCE`] units over at least [`MOTION_BATCHES`] batches.
+    /// REL_X/REL_Y in raw signed units: the window's net displacement must
+    /// exceed [`TAKEOVER_DISTANCE`] units over at least [`MOTION_BATCHES`]
+    /// batches.
     Relative,
-    /// ABS_X/ABS_Y, per axis: each axis's change is divided by its
+    /// ABS_X/ABS_Y, per axis: each axis's signed change is divided by its
     /// threshold — the raw distance scaled by the axis resolution, or 1% of
-    /// the axis range when none is reported — and the window's sum must
-    /// exceed 1 (a full threshold) over at least [`MOTION_BATCHES`] batches.
+    /// the axis range when none is reported — and the window's net
+    /// displacement must exceed 1 (a full threshold) over at least
+    /// [`MOTION_BATCHES`] batches.
     Absolute {
         /// The X axis's threshold in raw units; infinite when the device has
         /// no X axis.
@@ -185,8 +198,10 @@ enum MotionMode {
     },
     /// ABS_MT_POSITION_X/Y with one position reference and one tracking id
     /// per contact ([`ABS_MT_SLOT`], [`ABS_MT_TRACKING_ID`]), measured like
-    /// [`MotionMode::Absolute`], and counted only while exactly one contact
-    /// is down. A device is measured on one axis family only, so the same
+    /// [`MotionMode::Absolute`], and counted only while exactly one non-palm
+    /// contact is down: a slot whose tool type is [`MT_TOOL_PALM`] is not a
+    /// contact, so a resting palm never counts and a finger moving beside
+    /// it does. A device is measured on one axis family only, so the same
     /// physical movement is never counted twice and a slot switch is not a
     /// jump.
     Multitouch {
@@ -208,12 +223,21 @@ struct TakeoverMachine {
     mode: MotionMode,
     /// Batches closed by SYN_REPORT within [`MOTION_WINDOW`], oldest first.
     batches: Vec<Batch>,
-    /// The open batch's distance so far, closed by the next SYN_REPORT.
-    pending: f64,
+    /// The open batch's signed displacement so far, in takeover units,
+    /// closed by the next SYN_REPORT.
+    pending: (f64, f64),
     /// Whether the device advertises BTN_TOUCH, and whether a contact is
     /// down right now.
     has_touch: bool,
     touch_down: bool,
+    /// Whether the reader adopted the device mid-contact: a contact was
+    /// already down when the reader opened, so no tracking ids were seen.
+    /// While set, a position event in a slot with no tracking entry creates
+    /// one (a placeholder id) before measuring, so the first position only
+    /// sets the reference and later ones count. Cleared on the first
+    /// BTN_TOUCH release. Only matters to [`MotionMode::Multitouch`], whose
+    /// contacts are keyed by tracking id.
+    adopted: bool,
     /// When the current contact went down, for the tap window.
     touch_down_at: Option<Instant>,
     /// The last reported value of each ABS_X/ABS_Y position axis, to measure
@@ -232,24 +256,33 @@ struct TakeoverMachine {
     /// ABS_MT_TRACKING_ID -1 drops it. Only used by
     /// [`MotionMode::Multitouch`].
     tracking: HashMap<u32, i32>,
+    /// The last reported ABS_MT_TOOL_TYPE of each slot. A slot whose tool
+    /// type is [`MT_TOOL_PALM`] is a palm resting on the pad, not a contact:
+    /// it is not counted by [`TakeoverMachine::active_contacts`] and its
+    /// position never adds to [`TakeoverMachine::pending`]. A device that
+    /// never reports a tool type has no entry and behaves as if every
+    /// contact were a finger. Only used by [`MotionMode::Multitouch`].
+    tools: HashMap<u32, i32>,
 }
 
 impl TakeoverMachine {
-    /// A relative pointer (a mouse): raw |REL| sums, [`TAKEOVER_DISTANCE`]
-    /// units per takeover.
+    /// A relative pointer (a mouse): signed raw REL sums, [`TAKEOVER_DISTANCE`]
+    /// units of net displacement per takeover.
     fn relative(has_touch: bool) -> Self {
         Self {
             mode: MotionMode::Relative,
             batches: Vec::new(),
-            pending: 0.0,
+            pending: (0.0, 0.0),
             has_touch,
             touch_down: false,
+            adopted: false,
             touch_down_at: None,
             last_x: None,
             last_y: None,
             slot: 0,
             slots: HashMap::new(),
             tracking: HashMap::new(),
+            tools: HashMap::new(),
         }
     }
 
@@ -294,11 +327,15 @@ impl TakeoverMachine {
                 _ => Decision::None,
             },
             EventType::RELATIVE => {
-                // A scroll wheel is not the pointer moving.
-                if matches!(self.mode, MotionMode::Relative)
-                    && (code == RelativeAxisCode::REL_X.0 || code == RelativeAxisCode::REL_Y.0)
-                {
-                    self.pending += value.unsigned_abs() as f64;
+                // A scroll wheel is not the pointer moving. The signed raw
+                // change accumulates per axis: jitter that cancels out adds
+                // nothing to the net displacement.
+                if matches!(self.mode, MotionMode::Relative) {
+                    if code == RelativeAxisCode::REL_X.0 {
+                        self.pending.0 += value as f64;
+                    } else if code == RelativeAxisCode::REL_Y.0 {
+                        self.pending.1 += value as f64;
+                    }
                 }
                 Decision::None
             }
@@ -322,6 +359,8 @@ impl TakeoverMachine {
                         self.slot = value as u32;
                     } else if code == AbsoluteAxisCode::ABS_MT_TRACKING_ID.0 {
                         self.feed_tracking(value);
+                    } else if code == AbsoluteAxisCode::ABS_MT_TOOL_TYPE.0 {
+                        self.tools.insert(self.slot, value);
                     }
                 }
                 let counts = matches!(mode, MotionMode::Absolute { .. } | MotionMode::Multitouch { .. })
@@ -330,20 +369,38 @@ impl TakeoverMachine {
                     match mode {
                         MotionMode::Absolute { x, y } => {
                             if code == AbsoluteAxisCode::ABS_X.0 {
-                                self.pending += abs_change(&mut self.last_x, x, value);
+                                self.pending.0 += abs_change(&mut self.last_x, x, value);
                             } else if code == AbsoluteAxisCode::ABS_Y.0 {
-                                self.pending += abs_change(&mut self.last_y, y, value);
+                                self.pending.1 += abs_change(&mut self.last_y, y, value);
                             }
                         }
                         MotionMode::Multitouch { x, y } => {
                             if code == AbsoluteAxisCode::ABS_MT_POSITION_X.0
                                 || code == AbsoluteAxisCode::ABS_MT_POSITION_Y.0
                             {
+                                // An adopted contact — already down when the
+                                // reader opened — has no tracking id yet: it
+                                // gets a placeholder so the first position
+                                // only sets the reference and later ones
+                                // count.
+                                if self.adopted && !self.tracking.contains_key(&self.slot) {
+                                    self.tracking.insert(self.slot, ADOPTED_TRACKING_ID);
+                                }
+                                // A palm's position stays current but never
+                                // counts: only a finger's movement is pointer
+                                // movement.
+                                let palm = self.is_palm(self.slot);
                                 let pos = self.slots.entry(self.slot).or_insert((None, None));
                                 if code == AbsoluteAxisCode::ABS_MT_POSITION_X.0 {
-                                    self.pending += abs_change(&mut pos.0, x, value);
+                                    let dx = abs_change(&mut pos.0, x, value);
+                                    if !palm {
+                                        self.pending.0 += dx;
+                                    }
                                 } else {
-                                    self.pending += abs_change(&mut pos.1, y, value);
+                                    let dy = abs_change(&mut pos.1, y, value);
+                                    if !palm {
+                                        self.pending.1 += dy;
+                                    }
                                 }
                             }
                         }
@@ -380,6 +437,9 @@ impl TakeoverMachine {
             }
             0 if self.touch_down => {
                 self.touch_down = false;
+                // The adoption ends with the contact: from here on the
+                // device's own tracking ids are trusted again.
+                self.adopted = false;
                 let tap = self
                     .touch_down_at
                     .is_some_and(|at| now.duration_since(at) <= TAP_WINDOW);
@@ -391,6 +451,7 @@ impl TakeoverMachine {
                 self.last_y = None;
                 self.slots.clear();
                 self.tracking.clear();
+                self.tools.clear();
                 if tap {
                     Decision::Takeover
                 } else {
@@ -406,51 +467,66 @@ impl TakeoverMachine {
     /// ABS_MT_TRACKING_ID: -1 ends the contact in the current slot, a value
     /// of 0 or more starts a new one. A new contact gets a fresh entry with
     /// no position reference, so its first position only sets the reference
-    /// — a contact replaced by another one elsewhere is not a jump.
+    /// — a contact replaced by another one elsewhere is not a jump. The
+    /// slot's tool type ends with its contact: a palm slot that lifts is
+    /// forgotten, so a finger taking its place is measured.
     fn feed_tracking(&mut self, value: i32) {
         if value < 0 {
             self.tracking.remove(&self.slot);
             self.slots.remove(&self.slot);
+            self.tools.remove(&self.slot);
         } else {
             self.tracking.insert(self.slot, value);
             self.slots.insert(self.slot, (None, None));
         }
     }
 
-    /// How many contacts are down right now: the slots whose tracking id is
-    /// non-negative.
-    fn active_contacts(&self) -> usize {
-        self.tracking.len()
+    /// Whether a slot's last reported tool type was a palm. A device that
+    /// never reports ABS_MT_TOOL_TYPE has no entry, so every contact counts.
+    fn is_palm(&self, slot: u32) -> bool {
+        self.tools.get(&slot).is_some_and(|&t| t == MT_TOOL_PALM)
     }
 
-    /// Closes the open batch (SYN_REPORT) and decides: enough motion within
-    /// the window — at least [`MOTION_BATCHES`] batches totalling more than
-    /// the threshold — is a takeover. The window is consumed on a decision,
-    /// so one gesture cannot fire twice.
+    /// How many contacts are down right now: the slots whose tracking id is
+    /// non-negative and whose tool type is not a palm.
+    fn active_contacts(&self) -> usize {
+        self.tracking
+            .keys()
+            .filter(|&&slot| !self.is_palm(slot))
+            .count()
+    }
+
+    /// Closes the open batch (SYN_REPORT) and decides: enough net motion
+    /// within the window — at least [`MOTION_BATCHES`] batches whose signed
+    /// displacements sum to more than the threshold — is a takeover. Jitter
+    /// that cancels out adds nothing, so only the net vector counts. The
+    /// window is consumed on a decision, so one gesture cannot fire twice.
     fn close_batch(&mut self, now: Instant) -> Decision {
         // Motion counts only while exactly one contact is down: a palm
         // (several contacts) or a two-finger gesture is not pointer
         // movement. Discard the open batch before it is recorded.
         if matches!(self.mode, MotionMode::Multitouch { .. }) && self.active_contacts() != 1 {
-            self.pending = 0.0;
+            self.pending = (0.0, 0.0);
         }
-        if self.pending > 0.0 {
-            self.batches.push(Batch {
-                at: now,
-                distance: self.pending,
-            });
+        let (dx, dy) = self.pending;
+        if dx != 0.0 || dy != 0.0 {
+            self.batches.push(Batch { at: now, dx, dy });
         }
-        self.pending = 0.0;
+        self.pending = (0.0, 0.0);
         if let Some(cutoff) = now.checked_sub(MOTION_WINDOW) {
             self.batches.retain(|b| b.at > cutoff);
         }
         if self.batches.len() >= MOTION_BATCHES {
-            let total: f64 = self.batches.iter().map(|b| b.distance).sum();
+            let (sx, sy) = self
+                .batches
+                .iter()
+                .fold((0.0, 0.0), |(x, y), b| (x + b.dx, y + b.dy));
+            let net = sx.abs() + sy.abs();
             let limit = match self.mode {
                 MotionMode::Relative => TAKEOVER_DISTANCE as f64,
                 MotionMode::Absolute { .. } | MotionMode::Multitouch { .. } => 1.0,
             };
-            if total > limit {
+            if net > limit {
                 self.batches.clear();
                 return Decision::Takeover;
             }
@@ -459,13 +535,13 @@ impl TakeoverMachine {
     }
 }
 
-/// The change of one absolute axis in takeover distances: the raw change
+/// The signed change of one absolute axis in takeover units: the raw change
 /// divided by the axis's threshold. The first event of an axis only sets the
 /// reference — there is nothing to measure the change against yet. A
 /// non-positive threshold (an unusable axis) never contributes.
 fn abs_change(last: &mut Option<i32>, threshold: f64, value: i32) -> f64 {
     let change = match last {
-        Some(prev) if threshold > 0.0 => value.abs_diff(*prev) as f64 / threshold,
+        Some(prev) if threshold > 0.0 => (value as i64 - *prev as i64) as f64 / threshold,
         _ => 0.0,
     };
     *last = Some(value);
@@ -496,7 +572,7 @@ fn axis_threshold(info: AbsInfo) -> f64 {
 /// Which axis family measures a device's motion.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MotionFamily {
-    /// REL_X/REL_Y: raw |REL| sums.
+    /// REL_X/REL_Y: raw signed REL sums, judged on their net displacement.
     Relative,
     /// ABS_X/ABS_Y: per-axis thresholds.
     Absolute,
@@ -526,7 +602,7 @@ fn motion_family(has_rel: bool, has_abs_xy: bool, has_mt: bool) -> MotionFamily 
 }
 
 /// Builds the machine for one device from what it advertises: a device with
-/// relative axes measures raw |REL| sums; otherwise [`motion_family`] picks
+/// relative axes measures signed raw REL sums; otherwise [`motion_family`] picks
 /// one position axis family — the multitouch positions (tracked per
 /// contact) when the device has them, else ABS_X/ABS_Y — so the same
 /// physical movement is never counted twice and a slot switch is not a
@@ -726,25 +802,38 @@ fn is_keyboard_or_pointer(
 /// One pass over `/dev/input`: for every keyboard or pointer device that is
 /// not being read yet, spawn a reader thread for it. Returns how many
 /// readers were spawned.
+fn scan(
+    state: &Arc<Mutex<State>>,
+    paths: &Arc<Mutex<HashSet<PathBuf>>>,
+    rejected: &Arc<Mutex<HashMap<PathBuf, u64>>>,
+) -> usize {
+    scan_dir(Path::new(INPUT_DIR), state, paths, rejected)
+}
+
+/// One pass over `dir` (in production [`INPUT_DIR`]; the tests pass a temp
+/// dir): for every keyboard or pointer device that is not being read yet,
+/// spawn a reader thread for it. Returns how many readers were spawned.
 ///
 /// Only paths that are neither being read nor already rejected are opened:
 /// [`evdev::enumerate`] opens every `event*` node on every pass, and
 /// reopening a suspended touchpad (i2c-hid) wakes it from runtime suspend. A
 /// node that was opened and turned out not to be the agent's own keyboard or
 /// pointer is remembered in `rejected` by its inode, so it is not reopened on
-/// every pass; a replug (a new inode) is examined again. A device that cannot
-/// be opened (no permission yet) is retried on the next pass, not cached.
-fn scan(
+/// every pass; a replug (a new inode) is examined again — the stale entry is
+/// dropped when the mismatch is seen. A device that cannot be opened (no
+/// permission yet) is retried on the next pass, not cached.
+fn scan_dir(
+    dir: &Path,
     state: &Arc<Mutex<State>>,
     paths: &Arc<Mutex<HashSet<PathBuf>>>,
     rejected: &Arc<Mutex<HashMap<PathBuf, u64>>>,
 ) -> usize {
     let mut spawned = 0;
-    let Ok(dir) = std::fs::read_dir(INPUT_DIR) else {
+    let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
     };
     let mut present: HashSet<PathBuf> = HashSet::new();
-    for entry in dir.flatten() {
+    for entry in entries.flatten() {
         let file_name = entry.file_name();
         let Some(name) = file_name.to_str() else {
             continue;
@@ -760,14 +849,19 @@ fn scan(
         // The node's identity right now: a stat, not an open, so it does not
         // wake a suspended device.
         let ino = entry.metadata().map(|m| m.ino()).ok();
-        if let Some(ino) = ino
-            && rejected
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&path)
-                == Some(&ino)
-        {
-            continue;
+        if let Some(ino) = ino {
+            let mut rej = rejected.lock().unwrap_or_else(|e| e.into_inner());
+            match rej.get(&path).copied() {
+                // Already rejected at this very inode: skip without opening.
+                Some(stored) if stored == ino => continue,
+                // The file was replaced: the stale rejection never matches
+                // the new inode again, so it is dropped and the new file is
+                // examined.
+                Some(_) => {
+                    rej.remove(&path);
+                }
+                None => {}
+            }
         }
         // Opening the device is the expensive part — and it wakes a
         // suspended touchpad — so it happens only here, for a path that is
@@ -881,11 +975,15 @@ fn read_device(
     // Keys already held when the reader opens — it adopted the device
     // mid-press — are seeded, so their releases are not lost. A contact
     // already down counts for its motion, but its lift cannot be a tap: the
-    // press was not seen, so its duration is unknown.
+    // press was not seen, so its duration is unknown. The adopted flag lets
+    // the multitouch machine measure the contact's motion before any
+    // tracking id has been seen: its first position event creates a
+    // placeholder tracking entry and only sets the reference.
     if let Ok(keys) = dev.get_key_state() {
         for key in keys.iter() {
             if key == KeyCode::BTN_TOUCH {
                 feed.machine.touch_down = true;
+                feed.machine.adopted = true;
                 continue;
             }
             if let Some(k) = keycode_of(key) && !feed.held.contains(&k) {
@@ -1092,6 +1190,44 @@ mod tests {
         // The window is consumed: one more batch alone does not fire again.
         rel(&mut m, RelativeAxisCode::REL_X, 100, now);
         assert_eq!(syn(&mut m, now), Decision::None);
+    }
+
+    #[test]
+    fn opposing_relative_jitter_is_not_a_takeover() {
+        let now = Instant::now();
+        let mut m = mouse();
+        // A TrackPoint drifting +-2 with zero net movement: ten batches
+        // within the window, but the net displacement is zero, so nothing
+        // fires.
+        for i in 0..10 {
+            let dx = if i % 2 == 0 { 2 } else { -2 };
+            rel(&mut m, RelativeAxisCode::REL_X, dx, now);
+            assert_eq!(syn(&mut m, now), Decision::None, "jitter at {i}");
+        }
+        // Steady motion on top still fires once the net passes the bar:
+        // 9 > 8 over 11 batches.
+        rel(&mut m, RelativeAxisCode::REL_X, 9, now);
+        assert_eq!(syn(&mut m, now), Decision::Takeover);
+    }
+
+    #[test]
+    fn a_finger_oscillating_one_threshold_is_not_a_takeover() {
+        let t0 = Instant::now();
+        let mut m = TakeoverMachine::multitouch(40.0, 40.0, true);
+        assert_eq!(key(&mut m, KeyCode::BTN_TOUCH, 1, t0), Decision::None);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_SLOT, 0, t0);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_TRACKING_ID, 7, t0);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_POSITION_X, 100, t0);
+        assert_eq!(syn(&mut m, t0), Decision::None); // the reference only
+        // A finger oscillating +-40 (one full threshold) around its
+        // position: ten batches of 1.0 each, but the net displacement is
+        // zero, so it is not a takeover.
+        for i in 0..10 {
+            let now = t0 + Duration::from_millis(10 + i as u64 * 10);
+            let x = if i % 2 == 0 { 140 } else { 100 };
+            abs(&mut m, AbsoluteAxisCode::ABS_MT_POSITION_X, x, now);
+            assert_eq!(syn(&mut m, now), Decision::None, "oscillation at {i}");
+        }
     }
 
     #[test]
@@ -1512,6 +1648,147 @@ mod tests {
     }
 
     #[test]
+    fn a_palm_resting_while_a_finger_moves_is_a_takeover() {
+        let t0 = Instant::now();
+        let mut m = TakeoverMachine::multitouch(40.0, 40.0, true);
+        assert_eq!(key(&mut m, KeyCode::BTN_TOUCH, 1, t0), Decision::None);
+        // The finger on slot 0, with no tool type reported for it.
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_SLOT, 0, t0);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_TRACKING_ID, 10, t0);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_POSITION_X, 0, t0);
+        assert_eq!(syn(&mut m, t0), Decision::None);
+        // The palm on slot 1: its tool type says MT_TOOL_PALM, so it is not
+        // a contact.
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_SLOT, 1, t0);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_TRACKING_ID, 11, t0);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_TOOL_TYPE, MT_TOOL_PALM, t0);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_POSITION_X, 2000, t0);
+        assert_eq!(syn(&mut m, t0), Decision::None);
+        // The finger slides one threshold per report while the palm jitters
+        // its position: only the finger counts, and exactly one contact is
+        // down, so the motion fires.
+        for i in 1..=5 {
+            let now = t0 + Duration::from_millis(i as u64 * 20);
+            abs(&mut m, AbsoluteAxisCode::ABS_MT_SLOT, 0, now);
+            abs(&mut m, AbsoluteAxisCode::ABS_MT_POSITION_X, 40 * i, now);
+            abs(&mut m, AbsoluteAxisCode::ABS_MT_SLOT, 1, now);
+            abs(
+                &mut m,
+                AbsoluteAxisCode::ABS_MT_POSITION_X,
+                2000 + if i % 2 == 0 { -2 } else { 2 },
+                now,
+            );
+            let decision = syn(&mut m, now);
+            let expected = if i == 3 {
+                // Three batches of 1.0 net: over the threshold.
+                Decision::Takeover
+            } else {
+                Decision::None
+            };
+            assert_eq!(decision, expected, "palm + finger at {i}");
+        }
+    }
+
+    #[test]
+    fn two_non_palm_fingers_are_still_not_a_takeover() {
+        let t0 = Instant::now();
+        let mut m = TakeoverMachine::multitouch(40.0, 40.0, true);
+        assert_eq!(key(&mut m, KeyCode::BTN_TOUCH, 1, t0), Decision::None);
+        // Two fingers, both reporting a non-palm tool type.
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_SLOT, 0, t0);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_TRACKING_ID, 10, t0);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_TOOL_TYPE, 0, t0);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_POSITION_X, 0, t0);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_SLOT, 1, t0);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_TRACKING_ID, 11, t0);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_TOOL_TYPE, 0, t0);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_POSITION_X, 300, t0);
+        assert_eq!(syn(&mut m, t0), Decision::None);
+        // Two contacts moving together the way one finger did: two active
+        // non-palm contacts are not pointer movement.
+        let mut x0 = 0;
+        let mut x1 = 300;
+        for i in 0..5 {
+            let now = t0 + Duration::from_millis(10 + i as u64 * 30);
+            x0 += 60;
+            x1 += 60;
+            abs(&mut m, AbsoluteAxisCode::ABS_MT_SLOT, 0, now);
+            abs(&mut m, AbsoluteAxisCode::ABS_MT_POSITION_X, x0, now);
+            abs(&mut m, AbsoluteAxisCode::ABS_MT_SLOT, 1, now);
+            abs(&mut m, AbsoluteAxisCode::ABS_MT_POSITION_X, x1, now);
+            assert_eq!(syn(&mut m, now), Decision::None, "two fingers at {i}");
+        }
+    }
+
+    #[test]
+    fn a_palm_slot_is_forgotten_when_its_contact_ends() {
+        let t0 = Instant::now();
+        let mut m = TakeoverMachine::multitouch(40.0, 40.0, true);
+        assert_eq!(key(&mut m, KeyCode::BTN_TOUCH, 1, t0), Decision::None);
+        // A palm on slot 0.
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_SLOT, 0, t0);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_TRACKING_ID, 10, t0);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_TOOL_TYPE, MT_TOOL_PALM, t0);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_POSITION_X, 0, t0);
+        assert_eq!(syn(&mut m, t0), Decision::None);
+        // It lifts, and a finger takes the same slot without a tool type
+        // report: the palm's tool type ended with its contact, so the
+        // finger is measured.
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_TRACKING_ID, -1, t0);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_TRACKING_ID, 11, t0);
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_POSITION_X, 0, t0);
+        assert_eq!(syn(&mut m, t0), Decision::None);
+        // The finger's steady motion fires.
+        for i in 1..=3 {
+            let now = t0 + Duration::from_millis(20 + i as u64 * 20);
+            abs(&mut m, AbsoluteAxisCode::ABS_MT_POSITION_X, 40 * i, now);
+            let decision = syn(&mut m, now);
+            let expected = if i == 3 {
+                Decision::Takeover
+            } else {
+                Decision::None
+            };
+            assert_eq!(decision, expected, "replaced palm at {i}");
+        }
+    }
+
+    #[test]
+    fn an_adopted_contact_moving_counts() {
+        let t0 = Instant::now();
+        let mut m = TakeoverMachine::multitouch(40.0, 40.0, true);
+        // Seeded like read_device does: a contact was already down when the
+        // reader opened, so touch_down is true with no tracking ids yet.
+        m.touch_down = true;
+        m.adopted = true;
+        // The buffered press event arms the tap timer; it does not end the
+        // adoption.
+        assert_eq!(key(&mut m, KeyCode::BTN_TOUCH, 1, t0), Decision::None);
+        assert!(m.adopted);
+        // Slot 0's finger, with no tracking entry: its first position
+        // creates the placeholder and only sets the reference.
+        abs(&mut m, AbsoluteAxisCode::ABS_MT_POSITION_X, 100, t0);
+        assert_eq!(syn(&mut m, t0), Decision::None);
+        // Steady motion now counts: one threshold per batch, firing on the
+        // third.
+        for i in 1..=4 {
+            let now = t0 + Duration::from_millis(i as u64 * 20);
+            abs(&mut m, AbsoluteAxisCode::ABS_MT_POSITION_X, 100 + 40 * i, now);
+            let decision = syn(&mut m, now);
+            let expected = if i == 3 {
+                // Three batches of 1.0 net: over the threshold.
+                Decision::Takeover
+            } else {
+                Decision::None
+            };
+            assert_eq!(decision, expected, "adopted finger at {i}");
+        }
+        // The first release clears the adoption.
+        let lift = t0 + Duration::from_millis(500);
+        assert_eq!(key(&mut m, KeyCode::BTN_TOUCH, 0, lift), Decision::None);
+        assert!(!m.adopted);
+    }
+
+    #[test]
     fn a_seeded_contact_whose_press_was_buffered_can_still_be_a_tap() {
         // The reader adopted the device mid-press: get_key_state() seeded the
         // contact down without a start time, and the press event was still
@@ -1653,6 +1930,105 @@ mod tests {
         assert!(!is_keyboard_or_pointer(esc_or_a, rel_x, left, touch));
     }
 
+    /// A fresh temp directory for the scan tests; the caller removes it
+    /// afterwards.
+    fn temp_scan_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir()
+            .join(format!("open-skydive-scan-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("cannot create the temp scan dir");
+        dir
+    }
+
+    /// The shared state a scan pass works on: no readers, no paths, no
+    /// rejections.
+    struct ScanArgs {
+        state: Arc<Mutex<State>>,
+        paths: Arc<Mutex<HashSet<PathBuf>>>,
+        rejected: Arc<Mutex<HashMap<PathBuf, u64>>>,
+    }
+
+    fn scan_args() -> ScanArgs {
+        ScanArgs {
+            state: Arc::new(Mutex::new(State::default())),
+            paths: Arc::new(Mutex::new(HashSet::new())),
+            rejected: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    #[test]
+    fn scan_dir_over_plain_files_spawns_nothing_and_caches_nothing() {
+        let dir = temp_scan_dir("plain");
+        std::fs::write(dir.join("event0"), b"").unwrap();
+        std::fs::write(dir.join("event1"), b"").unwrap();
+        std::fs::write(dir.join("notevent"), b"").unwrap();
+        let a = scan_args();
+        let spawned = scan_dir(&dir, &a.state, &a.paths, &a.rejected);
+        assert_eq!(spawned, 0);
+        assert_eq!(a.state.lock().unwrap().readers, 0);
+        assert!(a.paths.lock().unwrap().is_empty());
+        // Device::open on a regular file fails, and a failed open is
+        // retried, not cached: nothing is remembered.
+        assert!(a.rejected.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_dir_skips_a_rejected_path_at_the_same_inode() {
+        let dir = temp_scan_dir("rejected");
+        let path = dir.join("event0");
+        std::fs::write(&path, b"").unwrap();
+        let ino = std::fs::metadata(&path).unwrap().ino();
+        let a = scan_args();
+        a.rejected.lock().unwrap().insert(path.clone(), ino);
+        let spawned = scan_dir(&dir, &a.state, &a.paths, &a.rejected);
+        assert_eq!(spawned, 0);
+        assert_eq!(a.state.lock().unwrap().readers, 0);
+        assert!(a.paths.lock().unwrap().is_empty());
+        // The entry stays untouched: the path was skipped without being
+        // opened, and nothing new was cached.
+        assert_eq!(a.rejected.lock().unwrap().get(&path), Some(&ino));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_dir_forgets_rejected_entries_whose_path_is_gone() {
+        let dir = temp_scan_dir("gone");
+        let gone = dir.join("event0");
+        let a = scan_args();
+        a.rejected.lock().unwrap().insert(gone, 42);
+        // The directory holds no event0 at all.
+        let spawned = scan_dir(&dir, &a.state, &a.paths, &a.rejected);
+        assert_eq!(spawned, 0);
+        assert!(a.rejected.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_dir_reexamines_a_rejected_path_whose_file_was_replaced() {
+        let dir = temp_scan_dir("replaced");
+        let path = dir.join("event0");
+        std::fs::write(&path, b"").unwrap();
+        let old_ino = std::fs::metadata(&path).unwrap().ino();
+        // Made while the old file still exists, then moved over it: deleting
+        // first lets the filesystem hand the same inode out again.
+        let fresh = dir.join("fresh");
+        std::fs::write(&fresh, b"").unwrap();
+        std::fs::rename(&fresh, &path).unwrap();
+        let new_ino = std::fs::metadata(&path).unwrap().ino();
+        assert_ne!(new_ino, old_ino, "the recreated file needs a new inode");
+        let a = scan_args();
+        a.rejected.lock().unwrap().insert(path.clone(), old_ino);
+        let spawned = scan_dir(&dir, &a.state, &a.paths, &a.rejected);
+        assert_eq!(spawned, 0);
+        // It is no longer skipped: it is examined, the open of a regular
+        // file fails, and a failed open is not cached, so no entry for it
+        // survives the pass.
+        assert!(a.rejected.lock().unwrap().get(&path).is_none());
+        assert!(a.paths.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     #[ignore = "creates virtual input devices and moves the real pointer; needs /dev/uinput and the input group"]
     fn hardware_sees_the_user_but_not_the_agent() {
@@ -1699,15 +2075,15 @@ mod tests {
         eprintln!("agent takeovers: {agent_takeovers}");
 
         // 5. Let the window empty, then the user's motion must count: five
-        //    batches of 2 units each are 10 > 8 units over 3+ batches.
+        //    batches of 2 units in one direction are 10 > 8 units of net
+        //    displacement over 3+ batches.
         std::thread::sleep(Duration::from_millis(600));
-        for i in 0..5 {
-            let dx = if i % 2 == 0 { 2 } else { -2 };
+        for _ in 0..5 {
             user_mouse
                 .emit(&[InputEvent::new(
                     EventType::RELATIVE.0,
                     RelativeAxisCode::REL_X.0,
-                    dx,
+                    2,
                 )])
                 .expect("emit failed");
             std::thread::sleep(Duration::from_millis(20));

@@ -2,8 +2,8 @@
 //!
 //! Pure geometry/keyboard helpers (`Rect`, `parse_hyprctl_monitors`, `to_abs`,
 //! `clamp_point`, `char_key`, `enigo_key`, `unicode_press_allowed`,
-//! `typed_shift`) plus [`Uinput`], which drives them through `/dev/uinput` so
-//! input also reaches native Wayland windows.
+//! `combo_safe_layout`, `typed_shift`) plus [`Uinput`], which drives them
+//! through `/dev/uinput` so input also reaches native Wayland windows.
 
 use anyhow::{anyhow, bail};
 use enigo::{Button, Key};
@@ -365,12 +365,19 @@ const MODIFIER_CODES: [KeyCode; 4] = [
 ];
 
 /// Whether a `Key::Unicode` press may go out on the active layout: a combo
-/// (a modifier held down) always goes — evdev codes are layout-independent
-/// positions, and Hyprland applies the active layout on top, so ctrl+<letter>
-/// presses the key in the US position, which is what most apps bind. A lone
-/// character is typed text and only goes on a confirmed US layout.
-fn unicode_press_allowed(modified: bool, layout_us: bool) -> bool {
-    modified || layout_us
+/// (a modifier held down) only goes on a layout whose letters are in the US
+/// positions — evdev codes are US key positions, and Hyprland applies the
+/// active layout on top, so on a Latin layout with the letters elsewhere
+/// (French AZERTY, German QWERTZ) the app sees a different shortcut; a
+/// layout without Latin letters is fine, apps fall back to the Latin keysym
+/// (see [`combo_safe_layout`]). A lone character is typed text and only goes
+/// on a confirmed US layout.
+fn unicode_press_allowed(modified: bool, layout_us: bool, combo_safe: bool) -> bool {
+    if modified {
+        combo_safe
+    } else {
+        layout_us
+    }
 }
 
 /// Name advertised for the virtual device (visible in input device lists).
@@ -504,19 +511,31 @@ pub struct Uinput {
     /// When the US keyboard layout was last confirmed; only a confirmed
     /// layout is cached, for 2 s.
     layout_checked_at: Option<Instant>,
+    /// When a combo-safe layout was last confirmed; only a confirmed layout
+    /// is cached, for 2 s (see [`Uinput::ensure_combo_layout`]).
+    combo_checked_at: Option<Instant>,
 }
 
 /// Run `hyprctl` with stdout piped and stderr nulled, waiting at most 1 s: a
 /// hung hyprctl must not stall input forever. `None` if it cannot be spawned,
 /// exits non-zero, or times out (the child is killed); `Some(stdout)` on
 /// success. Screen capture uses it too (see `crate::capture::linux`).
+pub(crate) fn hyprctl(args: &[&str]) -> Option<String> {
+    let mut cmd = std::process::Command::new("hyprctl");
+    cmd.args(args);
+    run_capped(cmd, Duration::from_secs(1))
+}
+
+/// Run `cmd` with stdout piped and stderr nulled, waiting at most `timeout`:
+/// a hung child must not stall the caller forever. `None` if it cannot be
+/// spawned, exits non-zero, or times out (the child is killed); `Some(stdout)`
+/// on success.
 ///
 /// stdout is read on its own thread while the child runs: output larger than
 /// the pipe buffer (~64 KB) would otherwise block the child on the full pipe
 /// until the timeout kills it, and the output would be lost with it.
-pub(crate) fn hyprctl(args: &[&str]) -> Option<String> {
-    let mut child = std::process::Command::new("hyprctl")
-        .args(args)
+fn run_capped(mut cmd: std::process::Command, timeout: Duration) -> Option<String> {
+    let mut child = cmd
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -530,7 +549,7 @@ pub(crate) fn hyprctl(args: &[&str]) -> Option<String> {
         let ok = stdout.read_to_string(&mut out).is_ok();
         (ok, out)
     });
-    let deadline = Instant::now() + Duration::from_secs(1);
+    let deadline = Instant::now() + timeout;
     let mut status = None;
     loop {
         match child.try_wait() {
@@ -608,14 +627,227 @@ fn layout_is_us(devices_json: &str, device: &str) -> Option<bool> {
     active_keymap(devices_json, device).map(|k| k == "English (US)")
 }
 
-/// A fresh `hyprctl devices -j` read: the virtual keyboard's active keymap and
-/// whether it is the US layout; `None` if that cannot be told (the command
-/// failed, the JSON is bad, or the keyboard is not listed).
-fn read_layout() -> Option<(String, bool)> {
+/// Whether combos (a modifier held plus a character) may go out on the
+/// layout `keymap` describes — Hyprland's `active_keymap`, e.g. "English
+/// (US)", "French (AZERTY)", "German (no dead keys)". The codes sent are US
+/// key positions and Hyprland applies the layout on top, so combos are right
+/// on layouts whose letters sit in the US positions, and on layouts without
+/// Latin letters (apps fall back to the Latin keysym), but wrong on other
+/// Latin layouts, where the app sees a different shortcut. The keymap is
+/// split into the base name (before " (") and the variant (inside the
+/// parentheses, possibly absent); anything unknown fails closed, including an
+/// unknown variant of a known layout: "Polish" is fine, "Polish (Germany, no
+/// dead keys)" is QWERTZ. Checked against the key positions in
+/// xkeyboard-config's symbols files.
+fn combo_safe_layout(keymap: &str) -> bool {
+    // Non-Latin scripts: no Latin letters to move, so combos fall back to
+    // the Latin keysym in apps and are safe.
+    const NON_LATIN: [&str; 36] = [
+        "Russian",
+        "Ukrainian",
+        "Belarusian",
+        "Bulgarian",
+        "Macedonian",
+        "Greek",
+        "Hebrew",
+        "Arabic",
+        "Persian",
+        "Georgian",
+        "Armenian",
+        "Thai",
+        "Kazakh",
+        "Kyrgyz",
+        "Mongolian",
+        "Tajik",
+        "Hindi",
+        "Bengali",
+        "Tamil",
+        "Telugu",
+        "Kannada",
+        "Malayalam",
+        "Gujarati",
+        "Punjabi",
+        "Nepali",
+        "Sinhala",
+        "Khmer",
+        "Lao",
+        "Burmese",
+        "Amharic",
+        "Tibetan",
+        "Uyghur",
+        "Urdu",
+        "Pashto",
+        "Dhivehi",
+        "Korean",
+    ];
+    // Bases whose letters sit in the US positions, on their own or with a
+    // variant made only of `KEEPS_POSITIONS` parts.
+    const US_POSITIONS: [&str; 31] = [
+        "English",
+        "Spanish",
+        "Portuguese",
+        "Italian",
+        "Swedish",
+        "Norwegian",
+        "Danish",
+        "Finnish",
+        "Dutch",
+        "Polish",
+        "Latvian",
+        "Lithuanian",
+        "Estonian",
+        "Romanian",
+        "Icelandic",
+        "Irish",
+        "Maltese",
+        "Indonesian",
+        "Vietnamese",
+        "Filipino",
+        "Esperanto",
+        "Turkish",
+        "Chinese",
+        "Japanese",
+        "Faroese",
+        "Catalan",
+        "Galician",
+        "Basque",
+        "Welsh",
+        "Afrikaans",
+        "Swahili",
+    ];
+    // The comma-separated parts of variants that leave the letters alone.
+    const KEEPS_POSITIONS: [&str; 67] = [
+        // Countries and languages.
+        "us",
+        "uk",
+        "australia",
+        "brazil",
+        "cameroon",
+        "canada",
+        "ghana",
+        "gillbt",
+        "india",
+        "kenya",
+        "latin",
+        "latin american",
+        "mali",
+        "multilingual",
+        "new zealand",
+        "nigeria",
+        "south africa",
+        "spain",
+        "tanzania",
+        // Keyboards and systems.
+        "abc",
+        "ansi",
+        "ibm",
+        "ibm 142",
+        "ibm/lenovo thinkpad",
+        "iso",
+        "macbook pro",
+        "macintosh",
+        "oadg 109a",
+        "sun type 6",
+        "sun type 6/7",
+        "us map",
+        "windows",
+        // Dead keys, symbols and digits.
+        "alt.",
+        "alt. intl.",
+        "altgr unicode combining",
+        "apostrophe",
+        "dead quotes",
+        "dead tilde",
+        "euro on 5",
+        "extended",
+        "intl.",
+        "no dead keys",
+        "sun dead keys",
+        "symbolic",
+        "the divide/multiply toggle the layout",
+        "tilde",
+        "western european altgr dead keys",
+        "with altgr dead keys",
+        "with altgr overrides",
+        "with dead keys",
+        "with middle-dot l",
+        "with rupee",
+        // Editions.
+        "adapted",
+        "alt-q",
+        "british keyboard",
+        "classic",
+        "legacy",
+        "standard",
+        "unicodeexpert",
+        // Another script: no Latin letters to move.
+        "arab melayu",
+        "arab pegon",
+        "baybayin",
+        "extended phonetic",
+        "kana",
+        "modern cyrillic",
+        "phonetic",
+        "qwerty",
+    ];
+    // Variants that would pass by their parts but do move letters.
+    const EXCEPTIONS: [&str; 3] = [
+        "Italian (Macintosh)", // W and Z swapped
+        "Romanian (Windows)",  // QWERTZ
+        "Sinhala (US)",        // D on Q
+    ];
+    // Variants that move the letters whatever the base, and the Turkish F
+    // variant: never safe.
+    const MOVED: [&str; 10] = [
+        "dvorak",
+        "colemak",
+        "workman",
+        "norman",
+        "bepo",
+        "bépo",
+        "azerty",
+        "qwertz",
+        "capewell",
+        "germany", // "Russian (Germany, phonetic)": QWERTZ underneath
+    ];
+    if EXCEPTIONS.contains(&keymap) {
+        return false;
+    }
+    let (base, variant) = match keymap.split_once(" (") {
+        Some((base, rest)) => (base, rest.strip_suffix(')').unwrap_or(rest)),
+        None => (keymap, ""),
+    };
+    let variant = variant.to_lowercase();
+    if MOVED.iter().any(|v| variant.contains(v)) || variant.eq_ignore_ascii_case("f") {
+        return false;
+    }
+    // Malay is excluded from the US-position bases: its Jawi form is Arabic
+    // script, so it counts as non-Latin.
+    if NON_LATIN.contains(&base) || base == "Malay" {
+        return true;
+    }
+    // Serbian is only safe in its Cyrillic form; "(Latin)" moves the letters.
+    if base == "Serbian" && !variant.contains("latin") {
+        return true;
+    }
+    // A variant that says QWERTY keeps the US positions.
+    if variant.contains("qwerty") {
+        return true;
+    }
+    US_POSITIONS.contains(&base)
+        && (variant.is_empty() || variant.split(", ").all(|part| KEEPS_POSITIONS.contains(&part)))
+}
+
+/// A fresh `hyprctl devices -j` read: the virtual keyboard's active keymap,
+/// whether it is the US layout, and whether combos are safe on it (see
+/// [`combo_safe_layout`]); `None` if that cannot be told (the command failed,
+/// the JSON is bad, or the keyboard is not listed).
+fn read_layout() -> Option<(String, bool, bool)> {
     let json = hyprctl(&["devices", "-j"])?;
     let keymap = active_keymap(&json, KEYBOARD_NAME)?;
     let us = layout_is_us(&json, KEYBOARD_NAME) == Some(true);
-    Some((keymap, us))
+    let combo_safe = combo_safe_layout(&keymap);
+    Some((keymap, us, combo_safe))
 }
 
 /// Whether CapsLock is on, read from the sysfs LED: any `/sys/class/leds`
@@ -762,6 +994,7 @@ impl Uinput {
             held: HeldKeys::default(),
             fresh_at: Instant::now(),
             layout_checked_at: None,
+            combo_checked_at: None,
         })
     }
 
@@ -848,13 +1081,21 @@ impl Uinput {
             .is_some_and(|at| at.elapsed() < Duration::from_secs(2))
     }
 
+    /// Whether a layout read within the 2 s cache confirmed a layout whose
+    /// letters are in the US positions (see [`combo_safe_layout`]); a
+    /// confirmed US layout counts as combo-safe too.
+    fn combo_safe_confirmed(&self) -> bool {
+        self.layout_us_confirmed()
+            || self.combo_checked_at.is_some_and(|at| at.elapsed() < Duration::from_secs(2))
+    }
+
     /// Refuse typed text unless the virtual keyboard is confirmed on a US
     /// layout: the codes sent are US-layout codes, and Hyprland applies the
     /// user's layout on top (on German QWERTZ, "yes" would come out "zes").
-    /// Character presses that are combos are exempt — see
-    /// [`unicode_press_allowed`]. Only a confirmed US layout is cached, for
-    /// 2 s; a verdict that cannot be told is re-read once after 200 ms, then
-    /// refused — the check fails closed.
+    /// Character presses that are combos go through
+    /// [`Uinput::ensure_combo_layout`] instead. Only a confirmed US layout is
+    /// cached, for 2 s; a verdict that cannot be told is re-read once after
+    /// 200 ms, then refused — the check fails closed.
     fn ensure_us_layout(&mut self) -> anyhow::Result<()> {
         if self
             .layout_checked_at
@@ -863,11 +1104,11 @@ impl Uinput {
             return Ok(());
         }
         match read_layout() {
-            Some((_, true)) => {
+            Some((_, true, _)) => {
                 self.layout_checked_at = Some(Instant::now());
                 Ok(())
             }
-            Some((keymap, false)) => bail!(
+            Some((keymap, _, _)) => bail!(
                 "typing text needs the English (US) keyboard layout (active: {keymap}); \
                  switch layout or use enigo"
             ),
@@ -876,13 +1117,57 @@ impl Uinput {
                 // is not listed yet): give it a moment and re-read once,
                 // ignoring the cache.
                 std::thread::sleep(Duration::from_millis(200));
-                if read_layout().is_some_and(|(_, us)| us) {
+                if read_layout().is_some_and(|(_, us, _)| us) {
                     self.layout_checked_at = Some(Instant::now());
                     return Ok(());
                 }
                 bail!(
                     "typing text needs the English (US) keyboard layout (active: could not \
                      be read); switch layout or use enigo"
+                )
+            }
+        }
+    }
+
+    /// Refuse combos (a modifier held plus a character) unless the active
+    /// layout keeps its letters in the US positions: the codes sent are US
+    /// positions, and Hyprland applies the user's layout on top, so on a
+    /// Latin layout with the letters elsewhere (French AZERTY, German QWERTZ)
+    /// the app sees a different shortcut. Layouts without Latin letters are
+    /// fine — apps fall back to the Latin keysym (see [`combo_safe_layout`]).
+    /// Only a confirmed combo-safe layout is cached, for 2 s; a verdict that
+    /// cannot be told is re-read once after 200 ms, then refused — the check
+    /// fails closed.
+    fn ensure_combo_layout(&mut self, combo: char) -> anyhow::Result<()> {
+        if self
+            .combo_checked_at
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(2))
+        {
+            return Ok(());
+        }
+        match read_layout() {
+            Some((_, _, true)) => {
+                self.combo_checked_at = Some(Instant::now());
+                Ok(())
+            }
+            Some((keymap, _, _)) => bail!(
+                "keyboard shortcuts need a layout with letters in the US positions \
+                 (active: {keymap}): on it the shortcut with {combo:?} would press a \
+                 different key; switch layout or use enigo"
+            ),
+            None => {
+                // Cannot tell yet (hyprctl failed, bad JSON, or the keyboard
+                // is not listed yet): give it a moment and re-read once,
+                // ignoring the cache.
+                std::thread::sleep(Duration::from_millis(200));
+                if read_layout().is_some_and(|(_, _, safe)| safe) {
+                    self.combo_checked_at = Some(Instant::now());
+                    return Ok(());
+                }
+                bail!(
+                    "keyboard shortcuts need a layout with letters in the US positions \
+                     (active: could not be read): on it the shortcut with {combo:?} \
+                     would press a different key; switch layout or use enigo"
                 )
             }
         }
@@ -994,14 +1279,23 @@ impl Uinput {
             bail!("unsupported key: {k:?}");
         };
         // Named keys are layout-independent. A character press is typed text
-        // unless a modifier is held, making it a combo: combos go on any
-        // layout, so the layout is not even read for one — a layout read must
-        // never stall a shortcut.
+        // unless a modifier is held, making it a combo: typed text needs a
+        // confirmed US layout, and a combo needs a layout whose letters are in
+        // the US positions (see [`combo_safe_layout`]); a confirmed US layout
+        // counts as combo-safe, so a shortcut is not stalled by a second read.
         if let Key::Unicode(c) = k {
             if down
-                && !unicode_press_allowed(self.holds_modifier(), self.layout_us_confirmed())
+                && !unicode_press_allowed(
+                    self.holds_modifier(),
+                    self.layout_us_confirmed(),
+                    self.combo_safe_confirmed(),
+                )
             {
-                self.ensure_us_layout()?;
+                if self.holds_modifier() {
+                    self.ensure_combo_layout(c)?;
+                } else {
+                    self.ensure_us_layout()?;
+                }
             }
             if !self.holds_modifier() {
                 // A lone character is typed text, so CapsLock inverts the
@@ -1602,15 +1896,81 @@ mod tests {
     }
 
     #[test]
-    fn unicode_press_gate_allows_combos_on_any_layout() {
-        // A combo goes out on any layout: the codes are positions, and
-        // Hyprland applies the active layout on top, so ctrl+<letter>
-        // presses the key in the US position.
-        assert!(unicode_press_allowed(true, true));
-        assert!(unicode_press_allowed(true, false));
+    fn combo_safe_layout_keeps_us_positions_and_drops_moved_letters() {
+        // US letter positions: combos are safe.
+        assert!(combo_safe_layout("English (US)"));
+        assert!(combo_safe_layout("English (UK)"));
+        assert!(combo_safe_layout("Portuguese (Brazil)"));
+        // Non-Latin scripts: apps fall back to the Latin keysym, safe.
+        assert!(combo_safe_layout("Russian"));
+        assert!(combo_safe_layout("Russian (phonetic)"));
+        assert!(combo_safe_layout("Greek"));
+        // Variants that move the letters: unsafe.
+        assert!(!combo_safe_layout("French (AZERTY)"));
+        assert!(!combo_safe_layout("English (Dvorak)"));
+        assert!(!combo_safe_layout("English (Colemak)"));
+        assert!(!combo_safe_layout("Turkish (F)"));
+        // Latin layouts with the letters elsewhere, and unknown ones: unsafe,
+        // failing closed.
+        assert!(!combo_safe_layout("French"));
+        assert!(!combo_safe_layout("German (no dead keys)"));
+        assert!(!combo_safe_layout("Czech"));
+        assert!(!combo_safe_layout("Serbian (Latin)"));
+        // Variants of US-position layouts that move the letters anyway.
+        for moved in [
+            "English (Carpalx)",
+            "English (3l)",
+            "Esperanto (Portugal, Nativo)",
+            "Filipino (Capewell-QWERF 2006, Latin)",
+            "Finnish (DAS)",
+            "Italian (Macintosh)",
+            "Latvian (Modern Latin)",
+            "Latvian (ergonomic, ŪGJRMV)",
+            "Lithuanian (LEKP)",
+            "Lithuanian (Ratise)",
+            "Polish (Germany, no dead keys)",
+            "Portuguese (Brazil, Nativo)",
+            "Romanian (Germany)",
+            "Romanian (Windows)",
+            "Russian (Germany, phonetic)",
+            "Turkish (E)",
+            "Turkish (Germany)",
+            "Vietnamese (AÐERTY)",
+            "Vietnamese (France)",
+            "English (some new variant)",
+        ] {
+            assert!(!combo_safe_layout(moved), "{moved}");
+        }
+        // Variants that only change symbols or dead keys.
+        for kept in [
+            "English (US, intl., with dead keys)",
+            "English (UK, extended, Windows)",
+            "Italian (Windows)",
+            "Polish (legacy)",
+            "Portuguese (Brazil, IBM/Lenovo ThinkPad, no dead keys)",
+            "Spanish (Latin American)",
+            "Turkish (Alt-Q)",
+            "Vietnamese (US)",
+        ] {
+            assert!(combo_safe_layout(kept), "{kept}");
+        }
+        // A variant that says QWERTY keeps the US positions.
+        assert!(combo_safe_layout("Czech (QWERTY)"));
+        assert!(combo_safe_layout("Hungarian (QWERTY)"));
+    }
+
+    #[test]
+    fn unicode_press_gate_needs_combo_safe_for_combos_and_us_for_text() {
+        // A combo only goes on a layout whose letters are in the US positions.
+        assert!(unicode_press_allowed(true, true, true));
+        assert!(unicode_press_allowed(true, false, true));
+        assert!(!unicode_press_allowed(true, true, false));
+        assert!(!unicode_press_allowed(true, false, false));
         // Typed text only on a confirmed US layout.
-        assert!(unicode_press_allowed(false, true));
-        assert!(!unicode_press_allowed(false, false));
+        assert!(unicode_press_allowed(false, true, true));
+        assert!(unicode_press_allowed(false, true, false));
+        assert!(!unicode_press_allowed(false, false, true));
+        assert!(!unicode_press_allowed(false, false, false));
     }
 
     #[test]
@@ -1806,5 +2166,41 @@ mod tests {
             .unwrap_or_else(|e| panic!("could not read {}: {e}", path.display()));
         let _ = std::fs::remove_file(&path);
         assert_eq!(content, "Hello, World! 123 _+{}\n");
+    }
+
+    /// A child that outlives the timeout is killed: `run_capped` returns
+    /// `None` promptly instead of waiting the child out.
+    #[test]
+    fn run_capped_kills_a_child_that_outruns_its_timeout() {
+        let start = Instant::now();
+        let mut cmd = std::process::Command::new("sleep");
+        cmd.args(["5"]);
+        let out = run_capped(cmd, Duration::from_millis(300));
+        assert!(out.is_none());
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "run_capped waited {:?} instead of ~300 ms",
+            start.elapsed()
+        );
+    }
+
+    /// Output larger than a pipe buffer (~64 KB) is captured in full: the
+    /// reader drains stdout while the child runs, so a full pipe cannot
+    /// block the child into the timeout and lose the output with it.
+    #[test]
+    fn run_capped_captures_output_larger_than_a_pipe_buffer() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "head -c 300000 /dev/zero | tr '\\0' a"]);
+        let out = run_capped(cmd, Duration::from_secs(10));
+        assert_eq!(out.as_deref().map(str::len), Some(300000));
+    }
+
+    /// A child that exits non-zero is `None`, however generous the timeout.
+    #[test]
+    fn run_capped_returns_none_when_the_child_fails() {
+        assert!(
+            run_capped(std::process::Command::new("false"), Duration::from_secs(10))
+                .is_none()
+        );
     }
 }

@@ -350,38 +350,12 @@ fn dpms_off(json: &str, output: &str) -> bool {
 }
 
 /// The stdout of `hyprctl monitors -j`, waited out at most 1 s (a hung
-/// hyprctl must not stall the capture loop, as in the input backend).
-/// `None` if it cannot be run, exits non-zero or times out; the child is
-/// killed and reaped if it does not exit in time (see [`ReapGuard`]).
+/// hyprctl must not stall the capture loop, as in the input backend): the
+/// shared [`crate::control::linux::hyprctl`], which reads stdout on its own
+/// thread while the child runs and kills and reaps it if it overruns the
+/// cap. `None` if it cannot be run, exits non-zero or times out.
 fn monitors_json() -> Option<String> {
-    let child = std::process::Command::new("hyprctl")
-        .args(["monitors", "-j"])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
-    let mut guard = ReapGuard::new(child);
-    let deadline = Instant::now() + Duration::from_secs(1);
-    loop {
-        match guard.child.try_wait() {
-            Ok(Some(status)) if status.success() => {
-                guard.disarm();
-                let mut out = String::new();
-                if let Some(mut stdout) = guard.child.stdout.take() {
-                    let _ = stdout.read_to_string(&mut out);
-                }
-                return Some(out);
-            }
-            Ok(Some(_)) => return None,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(_) => return None,
-        }
-    }
+    crate::control::linux::hyprctl(&["monitors", "-j"])
 }
 
 /// The `fullscreen` field of a client. Hyprland 0.42 and newer report a

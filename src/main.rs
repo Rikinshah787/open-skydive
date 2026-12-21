@@ -14,6 +14,7 @@ mod bridge;
 mod ax;
 mod bench;
 mod capture;
+mod commands;
 mod config;
 mod control;
 mod decider;

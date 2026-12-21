@@ -468,11 +468,102 @@ pub fn typed(focused: Option<(Element, Option<String>, bool)>, text: &str) -> Ty
     }
 }
 
+mod tree;
+
 #[cfg(target_os = "macos")]
-pub use mac::{
-    board_labels, controls_near, element_at, focused, labelled_near, named_on_screen, on_top, press, screen_key, trusted,
-    web_area, PageReader,
-};
+mod mac;
+
+#[cfg(target_os = "macos")]
+pub fn element_at(x: f64, y: f64) -> Option<Element> {
+    tree::element_at(&mac::Mac, x, y)
+}
+#[cfg(target_os = "macos")]
+pub fn controls_near(p: (f64, f64), radius: f64) -> Vec<Element> {
+    tree::controls_near(&mac::Mac, p, radius)
+}
+#[cfg(target_os = "macos")]
+pub fn labelled_near(p: (f64, f64), radius: f64, target: &str) -> Vec<Element> {
+    tree::labelled_near(&mac::Mac, p, radius, target)
+}
+#[cfg(target_os = "macos")]
+pub fn focused() -> Option<(Element, Option<String>, bool)> {
+    tree::focused(&mac::Mac)
+}
+#[cfg(target_os = "macos")]
+pub fn press(target: &Element) -> Result<(), &'static str> {
+    tree::press(&mac::Mac, target)
+}
+#[cfg(target_os = "macos")]
+pub fn on_top(target: &Element) -> bool {
+    tree::on_top(&mac::Mac, target)
+}
+#[cfg(target_os = "macos")]
+pub fn named_on_screen(at: Option<(f64, f64)>) -> Vec<Element> {
+    tree::named_on_screen(&mac::Mac, at)
+}
+#[cfg(target_os = "macos")]
+pub fn board_labels() -> Vec<Element> {
+    tree::board_labels(&mac::Mac)
+}
+#[cfg(target_os = "macos")]
+pub fn web_area() -> Option<(f64, f64, f64, f64)> {
+    tree::web_area(&mac::Mac)
+}
+#[cfg(target_os = "macos")]
+pub use mac::{PageReader, screen_key, trusted};
+
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub fn element_at(x: f64, y: f64) -> Option<Element> {
+    let l = linux::Linux::new()?;
+    tree::element_at(&l, x, y)
+}
+#[cfg(target_os = "linux")]
+pub fn controls_near(p: (f64, f64), radius: f64) -> Vec<Element> {
+    let Some(l) = linux::Linux::new() else { return Vec::new() };
+    tree::controls_near(&l, p, radius)
+}
+#[cfg(target_os = "linux")]
+pub fn labelled_near(p: (f64, f64), radius: f64, target: &str) -> Vec<Element> {
+    let Some(l) = linux::Linux::new() else { return Vec::new() };
+    tree::labelled_near(&l, p, radius, target)
+}
+#[cfg(target_os = "linux")]
+pub fn focused() -> Option<(Element, Option<String>, bool)> {
+    let l = linux::Linux::new()?;
+    tree::focused(&l)
+}
+#[cfg(target_os = "linux")]
+pub fn press(target: &Element) -> Result<(), &'static str> {
+    if !pressable(&target.role) {
+        return Err("not a button or link");
+    }
+    let Some(l) = linux::Linux::new() else { return Err("accessibility is not available") };
+    tree::press(&l, target)
+}
+#[cfg(target_os = "linux")]
+pub fn on_top(target: &Element) -> bool {
+    let Some(l) = linux::Linux::new() else { return true };
+    tree::on_top(&l, target)
+}
+#[cfg(target_os = "linux")]
+pub fn named_on_screen(at: Option<(f64, f64)>) -> Vec<Element> {
+    let Some(l) = linux::Linux::new() else { return Vec::new() };
+    tree::named_on_screen(&l, at)
+}
+#[cfg(target_os = "linux")]
+pub fn board_labels() -> Vec<Element> {
+    let Some(l) = linux::Linux::new() else { return Vec::new() };
+    tree::board_labels(&l)
+}
+#[cfg(target_os = "linux")]
+pub fn web_area() -> Option<(f64, f64, f64, f64)> {
+    let l = linux::Linux::new()?;
+    tree::web_area(&l)
+}
+#[cfg(target_os = "linux")]
+pub use linux::{screen_key, trusted};
 
 
 /// Two named things on screen to check the model's aim against: short,
@@ -565,54 +656,56 @@ fn board_edge(labels: &[Element], symbols: &str, files: bool) -> Option<[f64; 8]
     None
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn element_at(_: f64, _: f64) -> Option<Element> {
     None
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn controls_near(_: (f64, f64), _: f64) -> Vec<Element> {
     Vec::new()
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn labelled_near(_: (f64, f64), _: f64, _: &str) -> Vec<Element> {
     Vec::new()
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn focused() -> Option<(Element, Option<String>, bool)> {
     None
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn trusted() -> bool {
     false
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn press(e: &Element) -> Result<(), &'static str> {
     if !pressable(&e.role) {
         return Err("not a button or link");
     }
     Err("not supported on this platform")
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn on_top(_: &Element) -> bool {
     true
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn named_on_screen(_: Option<(f64, f64)>) -> Vec<Element> {
     Vec::new()
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn board_labels() -> Vec<Element> {
     Vec::new()
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn screen_key(_: Option<(f64, f64)>) -> Option<String> {
     None
 }
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn web_area() -> Option<(f64, f64, f64, f64)> {
     None
 }
+
+
 /// Reading a page is only there on macOS so far.
 #[cfg(not(target_os = "macos"))]
 pub struct PageReader;
@@ -636,602 +729,6 @@ pub struct Node {
     pub frame: (f64, f64, f64, f64),
     pub press: bool,
     pub kids: Vec<Node>,
-}
-
-#[cfg(target_os = "macos")]
-mod mac {
-    use super::{Element, Node, actionable, label_score, target_words};
-    use std::ffi::{CStr, CString, c_char, c_void};
-    use std::time::{Duration, Instant};
-
-    type CFTypeRef = *const c_void;
-
-    #[repr(C)]
-    #[derive(Default, Clone, Copy)]
-    struct CGPoint {
-        x: f64,
-        y: f64,
-    }
-    #[repr(C)]
-    #[derive(Default, Clone, Copy)]
-    struct CGSize {
-        w: f64,
-        h: f64,
-    }
-
-    const UTF8: u32 = 0x0800_0100;
-    const AX_POINT: u32 = 1;
-    const AX_SIZE: u32 = 2;
-
-    #[link(name = "ApplicationServices", kind = "framework")]
-    unsafe extern "C" {
-        fn AXIsProcessTrusted() -> bool;
-        fn AXUIElementCreateSystemWide() -> CFTypeRef;
-        fn AXUIElementCreateApplication(pid: i32) -> CFTypeRef;
-        fn AXUIElementCopyElementAtPosition(e: CFTypeRef, x: f32, y: f32, out: *mut CFTypeRef) -> i32;
-        fn AXUIElementCopyAttributeValue(e: CFTypeRef, attr: CFTypeRef, out: *mut CFTypeRef) -> i32;
-        fn AXUIElementSetAttributeValue(e: CFTypeRef, attr: CFTypeRef, v: CFTypeRef) -> i32;
-        fn AXUIElementGetPid(e: CFTypeRef, pid: *mut i32) -> i32;
-        fn AXUIElementSetMessagingTimeout(e: CFTypeRef, secs: f32) -> i32;
-        fn AXUIElementPerformAction(e: CFTypeRef, action: CFTypeRef) -> i32;
-        fn AXUIElementCopyActionNames(e: CFTypeRef, out: *mut CFTypeRef) -> i32;
-        fn AXValueGetValue(v: CFTypeRef, kind: u32, out: *mut c_void) -> bool;
-        fn AXValueGetTypeID() -> usize;
-        fn AXUIElementCopyMultipleAttributeValues(e: CFTypeRef, attrs: CFTypeRef, options: u32, out: *mut CFTypeRef) -> i32;
-    }
-
-    #[link(name = "CoreFoundation", kind = "framework")]
-    unsafe extern "C" {
-        static kCFBooleanTrue: CFTypeRef;
-        static kCFTypeArrayCallBacks: c_void;
-        fn CFEqual(a: CFTypeRef, b: CFTypeRef) -> bool;
-        fn CFArrayCreate(alloc: CFTypeRef, values: *const CFTypeRef, n: isize, callbacks: CFTypeRef) -> CFTypeRef;
-        fn CFRelease(r: CFTypeRef);
-        fn CFRetain(r: CFTypeRef) -> CFTypeRef;
-        fn CFGetTypeID(r: CFTypeRef) -> usize;
-        fn CFStringGetTypeID() -> usize;
-        fn CFArrayGetTypeID() -> usize;
-        fn CFStringCreateWithCString(alloc: CFTypeRef, s: *const c_char, enc: u32) -> CFTypeRef;
-        fn CFStringGetCString(s: CFTypeRef, buf: *mut c_char, len: isize, enc: u32) -> bool;
-        fn CFArrayGetCount(a: CFTypeRef) -> isize;
-        fn CFArrayGetValueAtIndex(a: CFTypeRef, i: isize) -> CFTypeRef;
-    }
-
-    /// An owned Core Foundation reference, released on drop.
-    struct Owned(CFTypeRef);
-    impl Drop for Owned {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                unsafe { CFRelease(self.0) }
-            }
-        }
-    }
-
-    fn retained(r: CFTypeRef) -> Owned {
-        Owned(unsafe { CFRetain(r) })
-    }
-
-    fn cfstr(s: &str) -> Owned {
-        let c = CString::new(s).unwrap_or_default();
-        Owned(unsafe { CFStringCreateWithCString(std::ptr::null(), c.as_ptr(), UTF8) })
-    }
-
-    fn string_of(r: CFTypeRef) -> Option<String> {
-        if r.is_null() || unsafe { CFGetTypeID(r) != CFStringGetTypeID() } {
-            return None;
-        }
-        let mut buf = vec![0 as c_char; 2048];
-        if !unsafe { CFStringGetCString(r, buf.as_mut_ptr(), buf.len() as isize, UTF8) } {
-            return None;
-        }
-        Some(unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy().into_owned())
-    }
-
-    fn attr(e: CFTypeRef, name: &str) -> Option<Owned> {
-        let key = cfstr(name);
-        let mut out: CFTypeRef = std::ptr::null();
-        let err = unsafe { AXUIElementCopyAttributeValue(e, key.0, &mut out) };
-        (err == 0 && !out.is_null()).then_some(Owned(out))
-    }
-
-    fn attr_string(e: CFTypeRef, name: &str) -> Option<String> {
-        attr(e, name)
-            .and_then(|v| string_of(v.0))
-            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
-            .filter(|s| !s.is_empty())
-    }
-
-    fn children(e: CFTypeRef) -> Vec<Owned> {
-        let Some(kids) = attr(e, "AXChildren") else { return Vec::new() };
-        if unsafe { CFGetTypeID(kids.0) != CFArrayGetTypeID() } {
-            return Vec::new();
-        }
-        let n = unsafe { CFArrayGetCount(kids.0) }.min(500);
-        (0..n)
-            .map(|i| unsafe { CFArrayGetValueAtIndex(kids.0, i) })
-            .filter(|k| !k.is_null())
-            .map(retained)
-            .collect()
-    }
-
-    fn frame(e: CFTypeRef) -> Option<(f64, f64, f64, f64)> {
-        let pos = attr(e, "AXPosition")?;
-        let size = attr(e, "AXSize")?;
-        let mut p = CGPoint::default();
-        let mut s = CGSize::default();
-        let ok = unsafe {
-            AXValueGetValue(pos.0, AX_POINT, &mut p as *mut CGPoint as *mut c_void)
-                && AXValueGetValue(size.0, AX_SIZE, &mut s as *mut CGSize as *mut c_void)
-        };
-        ok.then_some((p.x, p.y, s.w, s.h))
-    }
-
-    fn label(e: CFTypeRef, role: &str) -> String {
-        // A field's value is what was typed, not its name.
-        let value = if matches!(role, "AXTextField" | "AXTextArea" | "AXComboBox" | "AXSearchField") {
-            "AXPlaceholderValue"
-        } else {
-            "AXValue"
-        };
-        for n in ["AXTitle", "AXDescription", value, "AXHelp"] {
-            if let Some(s) = attr_string(e, n) {
-                return crate::tools::ellipsize(&s, 80);
-            }
-        }
-        // A web button often names itself only through its text inside.
-        if actionable(role) {
-            for k in children(e).iter().take(4) {
-                for a in ["AXValue", "AXTitle", "AXDescription"] {
-                    if let Some(s) = attr_string(k.0, a) {
-                        return crate::tools::ellipsize(&s, 80);
-                    }
-                }
-            }
-        }
-        String::new()
-    }
-
-    fn element(e: CFTypeRef) -> Option<Element> {
-        let role = attr_string(e, "AXRole").unwrap_or_default();
-        let frame = frame(e)?;
-        Some(Element { label: label(e, &role), role, frame })
-    }
-
-    /// Chromium browsers (Chrome, Brave, Arc, Comet, Edge) build the tree
-    /// of a web page only when an assistive app asks for it. Returns
-    /// whether this is the first time we asked this app.
-    fn wake(pid: i32) -> bool {
-        use std::collections::HashSet;
-        use std::sync::Mutex;
-        static WOKEN: Mutex<Option<HashSet<i32>>> = Mutex::new(None);
-        let mut w = WOKEN.lock().unwrap_or_else(|e| e.into_inner());
-        if !w.get_or_insert_with(HashSet::new).insert(pid) {
-            return false;
-        }
-        let app = Owned(unsafe { AXUIElementCreateApplication(pid) });
-        let set = |name: &str| unsafe { AXUIElementSetAttributeValue(app.0, cfstr(name).0, kCFBooleanTrue) };
-        // Electron apps take the first; Chrome refuses it (-25205, seen in
-        // 159) and builds its pages about 2 s after the second, though it
-        // reports an error for that one too.
-        if set("AXManualAccessibility") != 0 {
-            set("AXEnhancedUserInterface");
-        }
-        true
-    }
-
-    pub fn trusted() -> bool {
-        unsafe { AXIsProcessTrusted() }
-    }
-
-    /// The element with keyboard focus: itself, its text, and whether it
-    /// is a password field.
-    pub fn focused() -> Option<(Element, Option<String>, bool)> {
-        let sys = Owned(unsafe { AXUIElementCreateSystemWide() });
-        unsafe { AXUIElementSetMessagingTimeout(sys.0, 0.25) };
-        let app = attr(sys.0, "AXFocusedApplication")?;
-        let mut pid = 0;
-        if unsafe { AXUIElementGetPid(app.0, &mut pid) } == 0 && pid > 0 && wake(pid) {
-            std::thread::sleep(Duration::from_millis(150));
-        }
-        let f = attr(app.0, "AXFocusedUIElement")?;
-        let e = element(f.0).or_else(|| {
-            let role = attr_string(f.0, "AXRole").unwrap_or_default();
-            Some(Element { label: label(f.0, &role), role, frame: (0.0, 0.0, 0.0, 0.0) })
-        })?;
-        let secure = attr_string(f.0, "AXSubrole").as_deref() == Some("AXSecureTextField");
-        // The raw value, whitespace kept for the caller to normalise.
-        let value = attr(f.0, "AXValue").and_then(|v| string_of(v.0));
-        Some((e, value, secure))
-    }
-
-    fn raw_at(x: f64, y: f64) -> Option<Owned> {
-        let sys = Owned(unsafe { AXUIElementCreateSystemWide() });
-        unsafe { AXUIElementSetMessagingTimeout(sys.0, 0.25) };
-        let mut out: CFTypeRef = std::ptr::null();
-        let err = unsafe { AXUIElementCopyElementAtPosition(sys.0, x as f32, y as f32, &mut out) };
-        (err == 0 && !out.is_null()).then_some(Owned(out))
-    }
-
-    /// The deepest element at the point, waking a browser's page tree the
-    /// first time.
-    fn hit(x: f64, y: f64) -> Option<Owned> {
-        let h = raw_at(x, y)?;
-        let mut pid = 0;
-        if unsafe { AXUIElementGetPid(h.0, &mut pid) } == 0 && pid > 0 && wake(pid) {
-            // The page's tree is built on request: look again.
-            std::thread::sleep(Duration::from_millis(150));
-            return raw_at(x, y).or(Some(h));
-        }
-        Some(h)
-    }
-
-    fn actions(e: CFTypeRef) -> Vec<String> {
-        let mut out: CFTypeRef = std::ptr::null();
-        if unsafe { AXUIElementCopyActionNames(e, &mut out) } != 0 || out.is_null() {
-            return Vec::new();
-        }
-        let list = Owned(out);
-        if unsafe { CFGetTypeID(list.0) != CFArrayGetTypeID() } {
-            return Vec::new();
-        }
-        let n = unsafe { CFArrayGetCount(list.0) }.min(32);
-        (0..n).filter_map(|i| string_of(unsafe { CFArrayGetValueAtIndex(list.0, i) })).collect()
-    }
-
-    /// Press `target` (an element a click check confirmed) through
-    /// Accessibility, without moving the pointer. Looks it up again at its
-    /// centre and presses only the element with the same role and frame.
-    pub fn press(target: &Element) -> Result<(), &'static str> {
-        if !super::pressable(&target.role) {
-            return Err("not a button or link");
-        }
-        let (cx, cy) = target.center();
-        let h = hit(cx, cy).ok_or("nothing there")?;
-        let mut cur = retained(h.0);
-        for _ in 0..5 {
-            let role = attr_string(cur.0, "AXRole").unwrap_or_default();
-            if role == target.role {
-                if !frame(cur.0).is_some_and(|f| super::same_frame(f, target.frame)) {
-                    return Err("a different element is there now");
-                }
-                if !actions(cur.0).iter().any(|a| a == "AXPress") {
-                    return Err("it has no press action");
-                }
-                let name = cfstr("AXPress");
-                return match unsafe { AXUIElementPerformAction(cur.0, name.0) } {
-                    0 => Ok(()),
-                    _ => Err("the press was refused"),
-                };
-            }
-            match attr(cur.0, "AXParent") {
-                Some(p) => cur = p,
-                None => break,
-            }
-        }
-        Err("the element wasn't found again")
-    }
-
-    /// Whether `target` is what a click at its centre would reach, not
-    /// covered by an open dialog, menu or popover. True when nothing can be
-    /// read there (no reason to drop it).
-    pub fn on_top(target: &Element) -> bool {
-        let (cx, cy) = target.center();
-        let Some(h) = hit(cx, cy) else { return true };
-        let mut cur = retained(h.0);
-        for _ in 0..6 {
-            if attr_string(cur.0, "AXRole").as_deref() == Some(target.role.as_str())
-                && frame(cur.0).is_some_and(|f| super::same_frame(f, target.frame))
-            {
-                return true;
-            }
-            match attr(cur.0, "AXParent") {
-                Some(p) => cur = p,
-                None => break,
-            }
-        }
-        false
-    }
-
-    /// The clickable thing at (x, y) in screen points: the button, link or
-    /// field containing the deepest element there, or that element.
-    pub fn element_at(x: f64, y: f64) -> Option<Element> {
-        let h = hit(x, y)?;
-        let deepest = element(h.0);
-        let mut cur = retained(h.0);
-        for _ in 0..5 {
-            let role = attr_string(cur.0, "AXRole").unwrap_or_default();
-            if actionable(&role) {
-                return element(cur.0);
-            }
-            match attr(cur.0, "AXParent") {
-                Some(p) => cur = p,
-                None => break,
-            }
-        }
-        deepest
-    }
-
-    /// Elements within `radius` of `p` whose label names `target`, in the
-    /// window under `p`. Bounded in time and size: a huge page is cut short
-    /// rather than holding up the click.
-    /// Every named control within `radius` of `p` in the window there.
-    pub fn controls_near(p: (f64, f64), radius: f64) -> Vec<Element> {
-        let win = hit(p.0, p.1).and_then(|h| attr(h.0, "AXWindow").or_else(|| attr(h.0, "AXTopLevelUIElement")));
-        win.as_ref().map(|w| search(w, p, radius, &[], 300)).unwrap_or_default()
-    }
-
-    pub fn labelled_near(p: (f64, f64), radius: f64, target: &str) -> Vec<Element> {
-        let tw = target_words(target);
-        if tw.is_empty() {
-            return Vec::new();
-        }
-        let win = hit(p.0, p.1).and_then(|h| attr(h.0, "AXWindow").or_else(|| attr(h.0, "AXTopLevelUIElement")));
-        let mut out = win.as_ref().map(|w| search(w, p, radius, &tw, 400)).unwrap_or_default();
-        // Nothing by that name around the aim: look through the whole front
-        // window (where the model's point may not even be).
-        if out.is_empty()
-            && let Some(front) = front_window()
-        {
-            out = search(&front, p, f64::INFINITY, &tw, 700);
-        }
-        out
-    }
-
-    /// Labelled texts and controls in the front window (for aim checks).
-    pub fn named_on_screen(at: Option<(f64, f64)>) -> Vec<Element> {
-        scan(window_at(at), 300, |_| true)
-    }
-
-    /// One-character texts (a-h, 1-8): a board's edge labels, if any.
-    pub fn board_labels() -> Vec<Element> {
-        scan(front_window(), 120, |l| {
-            let mut c = l.chars();
-            c.next().is_some_and(|c| "abcdefgh12345678".contains(c.to_ascii_lowercase())) && c.next().is_none()
-        })
-    }
-
-    /// Labelled controls and texts in the front window whose label passes
-    /// `keep`, at most `cap` of them, within 400 ms.
-    fn scan(win: Option<Owned>, cap: usize, keep: impl Fn(&str) -> bool) -> Vec<Element> {
-        let Some(win) = win else { return Vec::new() };
-        let deadline = Instant::now() + Duration::from_millis(400);
-        let mut out = Vec::new();
-        let mut stack = vec![retained(win.0)];
-        let mut seen = 0;
-        while let Some(e) = stack.pop() {
-            seen += 1;
-            if seen > 6000 || Instant::now() > deadline || out.len() > cap {
-                break;
-            }
-            let role = attr_string(e.0, "AXRole").unwrap_or_default();
-            if (actionable(&role) || role == "AXStaticText")
-                && let Some(frame) = frame(e.0)
-            {
-                let l = label(e.0, &role);
-                let l = l.trim();
-                if !l.is_empty() && keep(l) {
-                    out.push(Element { role, label: l.to_string(), frame });
-                }
-            }
-            stack.extend(children(e.0));
-        }
-        out
-    }
-
-    /// Which screen this is: the front app and its window's title. The
-    /// model's aim, once checked, holds until this changes.
-    /// The window under `at` (screen points), or the front app's.
-    fn window_at(at: Option<(f64, f64)>) -> Option<Owned> {
-        if let Some(p) = at
-            && let Some(w) = hit(p.0, p.1).and_then(|h| attr(h.0, "AXWindow").or_else(|| attr(h.0, "AXTopLevelUIElement")))
-        {
-            return Some(w);
-        }
-        front_window()
-    }
-
-    /// "App | window title" of the window under `at` (a click's point), else
-    /// the front app's: what was in front (VS Code) is not always what is
-    /// being clicked (Chrome beside it).
-    pub fn screen_key(at: Option<(f64, f64)>) -> Option<String> {
-        if let Some(w) = at.and_then(|p| window_at(Some(p))) {
-            let app = attr(w.0, "AXParent");
-            let name = app.and_then(|a| attr_string(a.0, "AXTitle")).unwrap_or_default();
-            let title = attr_string(w.0, "AXTitle").unwrap_or_default();
-            return Some(format!("{name} | {title}"));
-        }
-        let sys = Owned(unsafe { AXUIElementCreateSystemWide() });
-        let app = attr(sys.0, "AXFocusedApplication")?;
-        let name = attr_string(app.0, "AXTitle").unwrap_or_default();
-        let win = attr(app.0, "AXFocusedWindow").or_else(|| attr(app.0, "AXMainWindow"));
-        let title = win.and_then(|w| attr_string(w.0, "AXTitle")).unwrap_or_default();
-        Some(format!("{name} | {title}"))
-    }
-
-    /// The frame of the web page in the front window (its AXWebArea), in
-    /// screen points: where a browser's viewport is.
-    pub fn web_area() -> Option<(f64, f64, f64, f64)> {
-        frame(find_web_area(&front_window()?)?.0).filter(|f| f.2 > 50.0 && f.3 > 50.0)
-    }
-
-    fn find_web_area(win: &Owned) -> Option<Owned> {
-        let deadline = Instant::now() + Duration::from_millis(250);
-        // Breadth first: the page sits a few levels down, under the toolbar.
-        let mut queue = std::collections::VecDeque::from([retained(win.0)]);
-        let mut seen = 0;
-        while let Some(e) = queue.pop_front() {
-            seen += 1;
-            if seen > 1500 || Instant::now() > deadline {
-                return None;
-            }
-            if attr_string(e.0, "AXRole").as_deref() == Some("AXWebArea") {
-                return Some(e);
-            }
-            queue.extend(children(e.0));
-        }
-        None
-    }
-
-    /// Reads the front window's page (or the whole window, in an app that
-    /// isn't a browser) again and again, quickly: the page is looked up
-    /// once, and each element's details come in one call.
-    pub struct PageReader {
-        root: Owned,
-        attrs: Owned,
-        press: Owned,
-    }
-
-    /// What each element is asked for, in this order.
-    const READ: [&str; 7] = ["AXRole", "AXPosition", "AXSize", "AXValue", "AXTitle", "AXDescription", "AXChildren"];
-    /// More than this on one page and the rest is left out.
-    const READ_CAP: usize = 1500;
-
-    impl PageReader {
-        pub fn open() -> Option<Self> {
-            let win = front_window()?;
-            let root = find_web_area(&win).unwrap_or(win);
-            let names: Vec<Owned> = READ.iter().map(|n| cfstr(n)).collect();
-            let raw: Vec<CFTypeRef> = names.iter().map(|n| n.0).collect();
-            // The array keeps its own references to the names.
-            let attrs = Owned(unsafe {
-                CFArrayCreate(std::ptr::null(), raw.as_ptr(), raw.len() as isize, &raw const kCFTypeArrayCallBacks as CFTypeRef)
-            });
-            (!attrs.0.is_null()).then(|| Self { root, attrs, press: cfstr("AXPress") })
-        }
-
-        /// The page now; None when it is gone or takes too long.
-        pub fn read(&self) -> Option<Node> {
-            let mut left = READ_CAP;
-            let deadline = Instant::now() + Duration::from_millis(300);
-            // Half a page is no answer: options could be missing from it.
-            self.node(self.root.0, deadline, &mut left).filter(|_| Instant::now() < deadline)
-        }
-
-        fn node(&self, e: CFTypeRef, deadline: Instant, left: &mut usize) -> Option<Node> {
-            if *left == 0 || Instant::now() > deadline {
-                return None;
-            }
-            *left -= 1;
-            let mut out: CFTypeRef = std::ptr::null();
-            if unsafe { AXUIElementCopyMultipleAttributeValues(e, self.attrs.0, 0, &mut out) } != 0 || out.is_null() {
-                return None;
-            }
-            let vals = Owned(out);
-            if unsafe { CFGetTypeID(vals.0) != CFArrayGetTypeID() || CFArrayGetCount(vals.0) != READ.len() as isize } {
-                return None;
-            }
-            // Borrowed from `vals`, which outlives every use below.
-            let v = |i: isize| unsafe { CFArrayGetValueAtIndex(vals.0, i) };
-            let role = string_of(v(0)).unwrap_or_default();
-            let text = match role.as_str() {
-                "AXStaticText" => string_of(v(3)),
-                // What was typed into a field is not the page's text.
-                "AXTextField" | "AXTextArea" | "AXSecureTextField" | "AXWebArea" => None,
-                _ => [4, 5].into_iter().filter_map(|i| string_of(v(i))).find(|s| !s.trim().is_empty()),
-            }
-            .unwrap_or_default();
-            let frame = frame_of(v(1), v(2)).unwrap_or_default();
-            let kids_ref = v(6);
-            let mut kids = Vec::new();
-            if role != "AXStaticText" && !kids_ref.is_null() && unsafe { CFGetTypeID(kids_ref) == CFArrayGetTypeID() } {
-                for i in 0..unsafe { CFArrayGetCount(kids_ref) } {
-                    let k = unsafe { CFArrayGetValueAtIndex(kids_ref, i) };
-                    if !k.is_null() {
-                        kids.extend(self.node(k, deadline, left));
-                    }
-                }
-            }
-            let press = super::pressable(&role) || (role == "AXGroup" && self.can_press(e));
-            Some(Node { role, text, frame, press, kids })
-        }
-
-        /// Whether a plain box answers clicks (a page can make anything a button).
-        fn can_press(&self, e: CFTypeRef) -> bool {
-            let mut out: CFTypeRef = std::ptr::null();
-            if unsafe { AXUIElementCopyActionNames(e, &mut out) } != 0 || out.is_null() {
-                return false;
-            }
-            let names = Owned(out);
-            (0..unsafe { CFArrayGetCount(names.0) })
-                .any(|i| unsafe { CFEqual(CFArrayGetValueAtIndex(names.0, i), self.press.0) })
-        }
-    }
-
-    fn frame_of(pos: CFTypeRef, size: CFTypeRef) -> Option<(f64, f64, f64, f64)> {
-        let is_value = |r: CFTypeRef| !r.is_null() && unsafe { CFGetTypeID(r) == AXValueGetTypeID() };
-        if !is_value(pos) || !is_value(size) {
-            return None;
-        }
-        let mut p = CGPoint::default();
-        let mut s = CGSize::default();
-        let ok = unsafe {
-            AXValueGetValue(pos, AX_POINT, &mut p as *mut CGPoint as *mut c_void)
-                && AXValueGetValue(size, AX_SIZE, &mut s as *mut CGSize as *mut c_void)
-        };
-        ok.then_some((p.x, p.y, s.w, s.h))
-    }
-
-    fn front_window() -> Option<Owned> {
-        let sys = Owned(unsafe { AXUIElementCreateSystemWide() });
-        let window = |app: Owned| {
-            let mut pid = 0;
-            if unsafe { AXUIElementGetPid(app.0, &mut pid) } == 0 && pid > 0 && wake(pid) {
-                std::thread::sleep(Duration::from_millis(150));
-            }
-            attr(app.0, "AXFocusedWindow").or_else(|| attr(app.0, "AXMainWindow"))
-        };
-        // The system-wide question can fail for as long as an app is in
-        // front (error -25204, seen with Chrome) or name one without a
-        // window; then ask which app is frontmost instead.
-        attr(sys.0, "AXFocusedApplication").and_then(window).or_else(|| {
-            let pid = crate::apps::front_pid()?;
-            let win = window(Owned(unsafe { AXUIElementCreateApplication(pid) }));
-            if win.is_none() {
-                log::debug!("ax: no window for the front app (pid {pid})");
-            }
-            win
-        })
-    }
-
-    fn search(win: &Owned, p: (f64, f64), radius: f64, tw: &[String], ms: u64) -> Vec<Element> {
-        let target = tw.join(" ");
-        let deadline = Instant::now() + Duration::from_millis(ms);
-        let mut out = Vec::new();
-        let mut stack = vec![retained(win.0)];
-        let mut seen = 0;
-        while let Some(e) = stack.pop() {
-            seen += 1;
-            if seen > 8000 || Instant::now() > deadline {
-                log::info!("ax: search for {target:?} cut short after {seen} elements");
-                break;
-            }
-            let fr = frame(e.0);
-            // A branch whose box is far from the point holds nothing near it.
-            if let Some((x, y, w, h)) = fr
-                && w > 1.0
-                && h > 1.0
-            {
-                let dx = (x - p.0).max(p.0 - (x + w)).max(0.0);
-                let dy = (y - p.1).max(p.1 - (y + h)).max(0.0);
-                if dx.hypot(dy) > radius {
-                    continue;
-                }
-            }
-            let role = attr_string(e.0, "AXRole").unwrap_or_default();
-            if (actionable(&role) || role == "AXStaticText" || role == "AXImage")
-                && let Some(frame) = fr
-            {
-                let l = label(e.0, &role);
-                // No target words: every named control (for the decider).
-                let keep = if tw.is_empty() { actionable(&role) && !l.is_empty() } else { label_score(&role, &l, tw) > 0 };
-                if keep {
-                    out.push(Element { role, label: l, frame });
-                }
-            }
-            stack.extend(children(e.0));
-        }
-        out
-    }
 }
 
 #[cfg(test)]

@@ -426,7 +426,7 @@ A full-duplex session with a speech-to-speech model over a WebSocket, like a vid
 - **Your language.** Set `[realtime] language` (defaults to your voice language, else English) so an accent doesn't make it switch languages.
 - **Nothing stored.** Audio and frames pass through memory on their way to the socket.
 
-Supported: **Gemini Live** (`BidiGenerateContent`, default model `gemini-4-live`; tested against the live service) and **OpenAI Realtime** (default model `gpt-realtime`). Start it by turning on the microphone, or launch straight into a call with `--listen`.
+Supported: **Gemini Live** (`BidiGenerateContent`, default model `gemini-4-live`; tested against the live service) and **OpenAI Realtime** (default model `gpt-realtime-2.1`). Start it by turning on the microphone, or launch straight into a call with `--listen`.
 
 </details>
 
@@ -465,7 +465,7 @@ cargo run --release -- --bench-reflex --seconds 30    # the reflex engine plays 
 - **Speech to text:** on-device macOS Speech by default (no key, audio never leaves the Mac), or any OpenAI-compatible `/audio/transcriptions` server (OpenAI, Groq, a local Whisper).
 - **Early start:** audio is cut into phrases at natural pauses, and each phrase goes to the agent as soon as it is transcribed, so work starts while you are still talking.
 - **Instant intents:** short commands such as “stop”, “wait”, “go ahead” or “yes, send it” are recognised on the device and acted on immediately. Anything longer goes to the model as new direction.
-- **Spoken replies:** the system voice (`say`), or any OpenAI-compatible `/audio/speech` server. Echo of its own voice is filtered out of the microphone.
+- **Spoken replies:** the system voice (`say`), or any OpenAI-compatible `/audio/speech` server, such as Kokoro-FastAPI or LocalAI (OpenAI shuts down its own speech models on January 6, 2027). If the server fails, the system voice reads the reply. Echo of its own voice is filtered out of the microphone.
 
 </details>
 
