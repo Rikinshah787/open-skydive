@@ -520,13 +520,22 @@ pub struct Uinput {
 /// hung hyprctl must not stall input forever. `None` if it cannot be spawned,
 /// exits non-zero, or times out (the child is killed); `Some(stdout)` on
 /// success. Screen capture uses it too (see `crate::capture::linux`).
+pub(crate) fn hyprctl(args: &[&str]) -> Option<String> {
+    let mut cmd = std::process::Command::new("hyprctl");
+    cmd.args(args);
+    run_capped(cmd, Duration::from_secs(1))
+}
+
+/// Run `cmd` with stdout piped and stderr nulled, waiting at most `timeout`:
+/// a hung child must not stall the caller forever. `None` if it cannot be
+/// spawned, exits non-zero, or times out (the child is killed); `Some(stdout)`
+/// on success.
 ///
 /// stdout is read on its own thread while the child runs: output larger than
 /// the pipe buffer (~64 KB) would otherwise block the child on the full pipe
 /// until the timeout kills it, and the output would be lost with it.
-pub(crate) fn hyprctl(args: &[&str]) -> Option<String> {
-    let mut child = std::process::Command::new("hyprctl")
-        .args(args)
+fn run_capped(mut cmd: std::process::Command, timeout: Duration) -> Option<String> {
+    let mut child = cmd
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -540,7 +549,7 @@ pub(crate) fn hyprctl(args: &[&str]) -> Option<String> {
         let ok = stdout.read_to_string(&mut out).is_ok();
         (ok, out)
     });
-    let deadline = Instant::now() + Duration::from_secs(1);
+    let deadline = Instant::now() + timeout;
     let mut status = None;
     loop {
         match child.try_wait() {
@@ -2027,5 +2036,41 @@ mod tests {
             .unwrap_or_else(|e| panic!("could not read {}: {e}", path.display()));
         let _ = std::fs::remove_file(&path);
         assert_eq!(content, "Hello, World! 123 _+{}\n");
+    }
+
+    /// A child that outlives the timeout is killed: `run_capped` returns
+    /// `None` promptly instead of waiting the child out.
+    #[test]
+    fn run_capped_kills_a_child_that_outruns_its_timeout() {
+        let start = Instant::now();
+        let mut cmd = std::process::Command::new("sleep");
+        cmd.args(["5"]);
+        let out = run_capped(cmd, Duration::from_millis(300));
+        assert!(out.is_none());
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "run_capped waited {:?} instead of ~300 ms",
+            start.elapsed()
+        );
+    }
+
+    /// Output larger than a pipe buffer (~64 KB) is captured in full: the
+    /// reader drains stdout while the child runs, so a full pipe cannot
+    /// block the child into the timeout and lose the output with it.
+    #[test]
+    fn run_capped_captures_output_larger_than_a_pipe_buffer() {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", "head -c 300000 /dev/zero | tr '\\0' a"]);
+        let out = run_capped(cmd, Duration::from_secs(10));
+        assert_eq!(out.as_deref().map(str::len), Some(300000));
+    }
+
+    /// A child that exits non-zero is `None`, however generous the timeout.
+    #[test]
+    fn run_capped_returns_none_when_the_child_fails() {
+        assert!(
+            run_capped(std::process::Command::new("false"), Duration::from_secs(10))
+                .is_none()
+        );
     }
 }

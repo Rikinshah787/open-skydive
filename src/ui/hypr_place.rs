@@ -56,11 +56,10 @@ pub fn move_bar(x: f32, y: f32) {
                 }
                 last = Some(global);
                 let (x, y) = global;
-                let _ = std::process::Command::new("hyprctl")
-                    .args(move_args(x, y))
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .status();
+                let args = move_args(x, y);
+                let _ = crate::control::linux::hyprctl(
+                    &args.iter().map(String::as_str).collect::<Vec<_>>(),
+                );
             }
         });
         tx
@@ -88,28 +87,23 @@ fn ours_has_focus(activewindow_json: &str, our_pid: u32) -> bool {
 /// Runs `hyprctl activewindow -j` and, only when this process owns the active
 /// window, `hyprctl dispatch focuscurrentorlast` (Hyprland's dispatcher for
 /// the previously focused window) on a background thread, so the UI thread is
-/// never blocked; `then` runs on that thread once focus is back — on every
-/// path, including errors and "not ours". When `HYPRLAND_INSTANCE_SIGNATURE`
-/// is unset or empty (not a Hyprland session) `then` runs directly on the
-/// caller's thread. Every error is ignored.
+/// never blocked; each call gives up after 1 s and kills the hung `hyprctl`
+/// (see `crate::control::linux::hyprctl`), so `then` runs on that thread once
+/// focus is back — on every path, including errors, "not ours" and a timed
+/// out `hyprctl`. When `HYPRLAND_INSTANCE_SIGNATURE` is unset or empty (not a
+/// Hyprland session) `then` runs directly on the caller's thread. Every error
+/// is ignored.
 pub fn give_focus_back(then: impl FnOnce() + Send + 'static) {
     if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none_or(|v| v.is_empty()) {
         then();
         return;
     }
     std::thread::spawn(move || {
-        let active = std::process::Command::new("hyprctl")
-            .args(["activewindow", "-j"])
-            .stderr(std::process::Stdio::null())
-            .output();
-        if let Ok(active) = active
-            && ours_has_focus(&String::from_utf8_lossy(&active.stdout), std::process::id())
+        let active = crate::control::linux::hyprctl(&["activewindow", "-j"]);
+        if let Some(active) = active
+            && ours_has_focus(&active, std::process::id())
         {
-            let _ = std::process::Command::new("hyprctl")
-                .args(["dispatch", "focuscurrentorlast"])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
+            let _ = crate::control::linux::hyprctl(&["dispatch", "focuscurrentorlast"]);
         }
         then();
     });
