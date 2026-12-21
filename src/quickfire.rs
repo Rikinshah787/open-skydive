@@ -32,6 +32,9 @@ const STUCK_FOR: Duration = Duration::from_millis(3000);
 /// The same options under different text count as a new question once the
 /// text has held still this long ("Correct!" shows for less).
 const SAME_OPTIONS_SETTLE: Duration = Duration::from_millis(700);
+/// How long options that came up while waiting are left alone after "none of
+/// these answers it". Still there after that, they are the question.
+const DOUBT_FOR: Duration = Duration::from_millis(1000);
 /// The most options one question can have.
 const MAX_OPTIONS: usize = 40;
 /// How much of the page's other text goes along with the question.
@@ -100,9 +103,27 @@ fn texts(n: &Node, out: &mut Vec<String>) {
     }
 }
 
+/// How many things to click are inside `n`, itself not counted.
+fn clickable_inside(n: &Node) -> usize {
+    n.kids.iter().map(|k| usize::from(k.press) + clickable_inside(k)).sum()
+}
+
+/// Whether `n` is one thing to click. A web app often listens for clicks on
+/// the box around the whole page, which makes that box clickable too: one
+/// that holds several things to click is their container, not an option.
+fn clickable(n: &Node) -> bool {
+    n.press && (n.role != "AXGroup" || clickable_inside(n) < 2)
+}
+
+/// Whether `a` covers all of `b`.
+fn covers(a: &Node, b: &Node) -> bool {
+    let ((ax, ay, aw, ah), (bx, by, bw, bh)) = (a.frame, b.frame);
+    ax <= bx && ay <= by && ax + aw >= bx + bw && ay + ah >= by + bh
+}
+
 /// The one thing to click in `n`: itself, or the only one inside it.
 fn target(n: &Node) -> Option<&Node> {
-    if n.press {
+    if clickable(n) {
         return Some(n);
     }
     let mut found = n.kids.iter().filter_map(target);
@@ -131,7 +152,10 @@ fn walk(n: &Node, path: String, groups: &mut Vec<Group>, loose: &mut Vec<String>
         }
     }
     let same_role = pieces.windows(2).all(|w| w[0].0.role == w[1].0.role);
-    if pieces.len() >= 2 && pieces.len() <= MAX_OPTIONS && same_role {
+    // Options lie side by side. A page with a button floating over it doesn't.
+    let apart = pieces.len() > MAX_OPTIONS
+        || !pieces.iter().enumerate().any(|(i, a)| pieces.iter().enumerate().any(|(j, b)| i != j && covers(a.0, b.0)));
+    if pieces.len() >= 2 && pieces.len() <= MAX_OPTIONS && same_role && apart {
         // "1", "2", "3"… in front of each is numbering, not text.
         let numbered = pieces.iter().enumerate().all(|(i, (_, w))| w[0].trim().parse() == Ok(i + 1));
         let options = pieces
@@ -149,7 +173,7 @@ fn walk(n: &Node, path: String, groups: &mut Vec<Group>, loose: &mut Vec<String>
         }
         return;
     }
-    if n.kids.is_empty() || n.press {
+    if n.kids.is_empty() || clickable(n) {
         texts(n, loose);
     } else {
         for k in &n.kids {
@@ -288,6 +312,11 @@ pub fn run(ctl: &mut Controller, shared: &Shared, cfg: &DeciderConfig, spec: &Sp
         ctl.click_at(x.round() as i32, y.round() as i32, Button::Left, 1)?;
     }
 
+    // What was there before the first question, and options that came up
+    // since but don't look like answers, with when that was said.
+    let mut before: Option<Page> = None;
+    let mut doubted: Vec<(Vec<String>, Instant)> = Vec::new();
+
     let begun = Instant::now();
     let deadline = begun + Duration::from_secs_f64(spec.seconds.clamp(1.0, MAX_SECONDS));
     let mut path: Option<String> = None;
@@ -320,9 +349,12 @@ pub fn run(ctl: &mut Controller, shared: &Shared, cfg: &DeciderConfig, spec: &Sp
         if words != around.0 {
             around = (words.clone(), seen);
         }
+        let before = before.get_or_insert_with(|| p.clone());
+        let doubt = |t: &[&str]| doubted.iter().find(|(x, _)| x == t).map(|(_, at)| *at);
         let group = p.groups.iter().find(|g| {
             let t = g.texts();
-            !g.risky() && path.as_ref().map_or_else(|| !passed.iter().any(|x| *x == t), |want| *want == g.path)
+            let new = || !passed.iter().any(|x| *x == t) && doubt(&t).is_none_or(|at| seen.duration_since(at) >= DOUBT_FOR);
+            !g.risky() && path.as_ref().map_or_else(new, |want| *want == g.path)
         });
         let Some(group) = group else {
             let waited = seen.duration_since(last_seen);
@@ -352,10 +384,11 @@ pub fn run(ctl: &mut Controller, shared: &Shared, cfg: &DeciderConfig, spec: &Sp
             }
         }
 
+        let may_be_none = path.is_none() && doubt(&options).is_none();
         // Ask, and keep reading meanwhile: a page still settling (or read
         // halfway through a change) must not be clicked on this answer.
         let (answer, steady) = std::thread::scope(|s| {
-            let ask = s.spawn(|| decider::choice(cfg, &spec.question, &p.text, &options, path.is_none()));
+            let ask = s.spawn(|| decider::choice(cfg, &spec.question, &p.text, &options, may_be_none));
             let steady = loop {
                 let again = read(&mut r);
                 let steady = again.groups.iter().any(|g| g == group);
@@ -372,7 +405,14 @@ pub fn run(ctl: &mut Controller, shared: &Shared, cfg: &DeciderConfig, spec: &Sp
             Some((Some(i), sure)) => (i, sure),
             Some((None, _)) => {
                 // Something else on the page; the question is still to come.
-                passed.push(options.iter().map(|t| t.to_string()).collect());
+                // Or it is the question, and a trick one: options that came up
+                // while waiting get asked about again if they stay.
+                let these = options.iter().map(|t| t.to_string()).collect();
+                if before.groups.iter().any(|g| g.texts() == options) {
+                    passed.push(these);
+                } else {
+                    doubted.push((these, Instant::now()));
+                }
                 continue;
             }
             None => break StopReason::NoAnswer,
@@ -409,7 +449,14 @@ mod tests {
         Node { role: "AXStaticText".into(), text: t.into(), frame: (12.0, 22.0, 50.0, 10.0), ..Node::default() }
     }
 
-    fn boxed(role: &str, press: bool, kids: Vec<Node>) -> Node {
+    fn down(n: &mut Node, by: f64) {
+        n.frame.1 += by;
+        n.kids.iter_mut().for_each(|k| down(k, by));
+    }
+
+    /// A box with its kids in rows, one below the other.
+    fn boxed(role: &str, press: bool, mut kids: Vec<Node>) -> Node {
+        kids.iter_mut().enumerate().for_each(|(i, k)| down(k, 40.0 * i as f64));
         Node { role: role.into(), press, frame: (10.0, 20.0, 300.0, 30.0), kids, ..Node::default() }
     }
 
@@ -449,6 +496,26 @@ mod tests {
         let p = page(&boxed("AXWebArea", false, vec![text("Capital of France?"), boxed("AXList", false, vec![li("Lyon"), li("Paris")])]));
         assert_eq!(p.groups[0].texts(), ["Lyon", "Paris"]);
         assert_eq!(p.text, "Capital of France?");
+    }
+
+    /// Qodo's Bug Chase: the app's root box is clickable, and so is the
+    /// cookie button that floats over it.
+    #[test]
+    fn a_clickable_box_around_the_page_is_not_an_option() {
+        let at = |n: Node, frame| Node { frame, ..n };
+        let app = |kids| at(boxed("AXGroup", true, kids), (0.0, 0.0, 1300.0, 760.0));
+        let cookies = || at(boxed("AXGroup", true, vec![text("COOKIE SETTINGS")]), (1250.0, 660.0, 40.0, 40.0));
+        let line = |i: usize, t: &str| {
+            let kids = vec![text(&i.to_string()), boxed("AXGroup", false, vec![text(t)])];
+            at(boxed("AXGroup", true, kids), (16.0, 20.0 + 46.0 * i as f64, 1268.0, 46.0))
+        };
+        let code = boxed("AXGroup", false, vec![line(1, "s = ' hello '"), line(2, "print(s.strip())")]);
+        let p = page(&boxed("AXWebArea", false, vec![app(vec![text("90s"), text("strip_bug.py"), code]), cookies()]));
+        assert_eq!(p.groups.len(), 1);
+        assert_eq!(p.groups[0].texts(), ["s = ' hello '", "print(s.strip())"]);
+        assert!(p.text.starts_with("90s\nstrip_bug.py"), "{}", p.text);
+        // The countdown before it offers nothing to choose from.
+        assert!(page(&boxed("AXWebArea", false, vec![app(vec![text("3")]), cookies()])).groups.is_empty());
     }
 
     #[test]

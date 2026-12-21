@@ -215,8 +215,22 @@ Measured on 2026-12-20 in Chrome 159, real clicks, the page as the judge:
   quickfire stays inside the group of options it started on and never presses
   a button that sends, submits or buys. The decoy was not pressed in any run.
 
-Limits: macOS only, needs `[decider]` set up, and the options must be readable
-through Accessibility (not drawn on a canvas).
+**On a page we didn't write.** Qodo's [Bug Chase](https://www.qodo.ai/bugechasegame/)
+is the same kind of round, with 30 Python snippets. One full round on 2026-12-21,
+by the game's own results screen: **25/30 in 19 s**. quickfire took 82 ms from
+question to click on average; 10.5 s of the round is the game's fixed 350 ms
+pause after each answer. The score was not submitted: the contest there
+doesn't allow automated entries.
+
+That was the fourth try. The first three stopped on the first snippet, and led to
+two fixes: a clickable box around the whole page is no longer taken for an
+option, and options the decision model first calls "not an answer" get a second
+look. The third cause is still there: in a wide window an animation on that page
+covers the code and takes the clicks, so the round was played in a window 780 px
+wide.
+
+Limits: macOS only, needs `[decider]` set up, the options must be readable
+through Accessibility (not drawn on a canvas), and nothing may cover them.
 
 ## Live call latency
 
