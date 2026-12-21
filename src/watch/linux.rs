@@ -2010,8 +2010,11 @@ mod tests {
         let path = dir.join("event0");
         std::fs::write(&path, b"").unwrap();
         let old_ino = std::fs::metadata(&path).unwrap().ino();
-        std::fs::remove_file(&path).unwrap();
-        std::fs::write(&path, b"").unwrap();
+        // Made while the old file still exists, then moved over it: deleting
+        // first lets the filesystem hand the same inode out again.
+        let fresh = dir.join("fresh");
+        std::fs::write(&fresh, b"").unwrap();
+        std::fs::rename(&fresh, &path).unwrap();
         let new_ino = std::fs::metadata(&path).unwrap().ino();
         assert_ne!(new_ino, old_ino, "the recreated file needs a new inode");
         let a = scan_args();
