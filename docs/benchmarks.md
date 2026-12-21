@@ -229,6 +229,41 @@ look. The third cause is still there: in a wide window an animation on that page
 covers the code and takes the clicks, so the round was played in a window 780 px
 wide.
 
+### A backup for what Jev is unsure of
+
+With `[decider.backup]` set, quickfire asks a second, larger model whenever Jev is
+under `min_confidence` (0.7). To pick it, all 23 chat models on Nebius got the 40
+snippets on 2026-12-21, one at a time, with thinking off (temperature 0).
+Those that got at least 39 at once, and Jev:
+
+| Model | Right of 40, each run | Median answer |
+|---|---|---:|
+| Jev | 38, 38, 38 | 71 ms |
+| **zai-org/GLM-5.2** | **40, 40, 40** | **335 ms** |
+| moonshotai/Kimi-K3.1-Pro | 40, 40, 40 | 440–508 ms |
+| NousResearch/Hermes-4-405B | 40, 39, 39 | 319–329 ms |
+| moonshotai/Kimi-K3 | 39, 40, 39 | 294–308 ms |
+| nvidia/Nemotron-3.5-Super-VL | 39, 39, 39 | 340–343 ms |
+| nvidia/Nemotron-3-Ultra-550b-a55b | 39, 39, 39 | 354–378 ms |
+| Qwen/Qwen3.8-27B | 39, 39, 39 | 345–361 ms |
+| deepseek-ai/DeepSeek-V4.1-Flash-1017 | 39, 39, 39 | 365–497 ms |
+
+Five models returned nothing with thinking off, and a sixth often did. With low
+effort thinking they got 39–40 in one run, in 399–789 ms.
+
+- **Together:** Jev with GLM-5.2 behind it gets **39/40** in all three runs of
+  `bugs_probe`, against 37–38 for Jev alone. It asks GLM-5.2 about 4 of the 40,
+  so the mean answer goes from about 75 to 113 ms and the median doesn't change.
+  The miss left is one Jev is 90% sure of.
+- **The wording counts.** Told to "pick the option that answers the question",
+  GLM-5.2 got one snippet wrong every time that it gets right when told to
+  "reply with the number only".
+- **All at once.** The 30 Python snippets of Qodo's game, sent at the same moment
+  over open connections, three races each: Jev alone 22–24 right in 0.13–0.21 s,
+  Jev with GLM-5.2 26 right in 0.58–0.74 s, GLM-5.2 alone 27–28 right in
+  0.92–1.21 s. That is only the models' part: no screen, no clicks and none of the
+  game's pauses, so it is not a time for the game.
+
 Limits: macOS only, needs `[decider]` set up, the options must be readable
 through Accessibility (not drawn on a canvas), and nothing may cover them.
 
@@ -317,6 +352,9 @@ python3 -m http.server 8123 --bind 127.0.0.1 --directory bench &
 open -a "Google Chrome" "http://localhost:8123/bugs.html?lang=js&seed=2"
 sleep 5; cargo run --release -- --quickfire \
   "One line of this code has a bug: a syntax error, a crash, or a wrong result. Which line must change to fix it?" Start
+
+# The same snippets off screen: the decision model, and its backup if configured
+cargo test bugs_probe -- --ignored --nocapture
 
 # Reflex engine (needs Screen Recording + Accessibility)
 cargo run --release -- --bench-reflex --seconds 30

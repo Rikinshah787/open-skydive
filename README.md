@@ -388,6 +388,12 @@ Vision models name things well but point at them badly, so every click carries t
 api_key_env = "TYPESAFE_API_KEY"      # or api_key_file = "~/.config/open-skydive/typesafe.key"
 # min_confidence = 0.7                # below this, the rules decide
 # timeout_ms = 1500                   # give up and use the rules after this long
+
+[decider.backup]                      # optional: a chat model for quickfire questions Jev is unsure of
+api_key_env = "NEBIUS_API_KEY"        # or api_key_file; the question and options on screen are sent there
+# base_url = "https://api.tokenfactory.nebius.com/v1"   # any OpenAI-compatible API
+# model = "zai-org/GLM-5.2"           # did best of 23 models, see docs/benchmarks.md
+# no_thinking = true                  # false for a server that refuses chat_template_kwargs
 ```
 
 **How it is tested.** The offline tests run with `cargo test`; the four probes ask the real model and need a key:

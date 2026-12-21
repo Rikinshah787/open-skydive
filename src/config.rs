@@ -147,6 +147,46 @@ pub struct DeciderConfig {
     pub min_confidence: f64,
     /// Give up after this long and click by the name rules.
     pub timeout_ms: u64,
+    /// A second model for quick-fire questions the first is unsure of.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backup: Option<BackupConfig>,
+}
+
+/// An ordinary chat model behind an OpenAI-compatible API, asked when the
+/// decision model is under `min_confidence`: slower, and right more often.
+/// The default did best of 23 models (docs/benchmarks.md).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BackupConfig {
+    pub base_url: String,
+    pub model: String,
+    pub api_key_env: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub api_key_file: Option<String>,
+    /// Ask the model to answer without thinking first (`chat_template_kwargs`,
+    /// as vLLM and Nebius take it). Turn it off for a server that refuses it.
+    pub no_thinking: bool,
+}
+
+impl Default for BackupConfig {
+    fn default() -> Self {
+        Self {
+            base_url: "https://api.tokenfactory.nebius.com/v1".into(),
+            model: "zai-org/GLM-5.2".into(),
+            api_key_env: "NEBIUS_API_KEY".into(),
+            api_key: None,
+            api_key_file: None,
+            no_thinking: true,
+        }
+    }
+}
+
+impl BackupConfig {
+    pub fn api_key(&self) -> Option<String> {
+        key_from(&self.api_key, &self.api_key_env, &self.api_key_file)
+    }
 }
 
 impl Default for DeciderConfig {
@@ -160,6 +200,7 @@ impl Default for DeciderConfig {
             api_key_file: None,
             min_confidence: 0.7,
             timeout_ms: 1500,
+            backup: None,
         }
     }
 }

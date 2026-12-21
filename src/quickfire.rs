@@ -233,6 +233,8 @@ pub enum StopReason {
 pub struct Report {
     /// Per answer: what was clicked, how sure, and options seen → clicked, ms.
     pub answers: Vec<(String, f64, f64)>,
+    /// How many of them the backup model gave.
+    pub backup: u32,
     /// Page reads, ms, summed, and how many.
     pub read_ms: f64,
     pub reads: u32,
@@ -263,8 +265,9 @@ impl Report {
             .map(|(i, a)| format!("#{} {:?}", i + 1, crate::tools::ellipsize(a.0.trim(), 40)))
             .collect();
         let unsure = if unsure.is_empty() { String::new() } else { format!(" Unsure of {}.", unsure.join(", ")) };
+        let backup = if self.backup > 0 { format!(" The backup model gave {} of them.", self.backup) } else { String::new() };
         format!(
-            "quickfire finished ({why}): {} answered in {:.1}s, {mean}; {:.0} ms a page read.{unsure} \
+            "quickfire finished ({why}): {} answered in {:.1}s, {mean}; {:.0} ms a page read.{backup}{unsure} \
              Look at the screen for the result.",
             self.answers.len(),
             self.elapsed.as_secs_f64(),
@@ -293,7 +296,7 @@ pub fn run(ctl: &mut Controller, shared: &Shared, cfg: &DeciderConfig, spec: &Sp
             other => break other?,
         }
     };
-    let mut r = Report { answers: Vec::new(), read_ms: 0.0, reads: 0, elapsed: Duration::ZERO, stop: StopReason::Time };
+    let mut r = Report { answers: Vec::new(), backup: 0, read_ms: 0.0, reads: 0, elapsed: Duration::ZERO, stop: StopReason::Time };
     let read = |r: &mut Report| {
         let t = Instant::now();
         let p = reader.read().map(|n| page(&n)).unwrap_or_default();
@@ -388,7 +391,7 @@ pub fn run(ctl: &mut Controller, shared: &Shared, cfg: &DeciderConfig, spec: &Sp
         // Ask, and keep reading meanwhile: a page still settling (or read
         // halfway through a change) must not be clicked on this answer.
         let (answer, steady) = std::thread::scope(|s| {
-            let ask = s.spawn(|| decider::choice(cfg, &spec.question, &p.text, &options, may_be_none));
+            let ask = s.spawn(|| decider::choice_or_backup(cfg, &spec.question, &p.text, &options, may_be_none));
             let steady = loop {
                 let again = read(&mut r);
                 let steady = again.groups.iter().any(|g| g == group);
@@ -399,11 +402,15 @@ pub fn run(ctl: &mut Controller, shared: &Shared, cfg: &DeciderConfig, spec: &Sp
             (ask.join().ok().flatten(), steady)
         });
         if !steady {
+            log::debug!("quickfire: the page changed while asking, after {:.0} ms", seen.elapsed().as_secs_f64() * 1000.0);
             continue;
         }
         let (pick, sure) = match answer {
-            Some((Some(i), sure)) => (i, sure),
-            Some((None, _)) => {
+            Some((Some(i), sure, backup)) => {
+                r.backup += u32::from(backup);
+                (i, sure)
+            }
+            Some((None, ..)) => {
                 // Something else on the page; the question is still to come.
                 // Or it is the question, and a trick one: options that came up
                 // while waiting get asked about again if they stay.
@@ -428,7 +435,8 @@ pub fn run(ctl: &mut Controller, shared: &Shared, cfg: &DeciderConfig, spec: &Sp
         clicked?;
         let done = Instant::now();
         let ms = done.duration_since(seen).as_secs_f64() * 1000.0;
-        log::info!("quickfire: {:?} ({sure:.2}) in {ms:.0} ms", options[pick]);
+        let gap = last.as_ref().map(|(_, _, at)| seen.duration_since(*at).as_secs_f64() * 1000.0).unwrap_or_default();
+        log::info!("quickfire: {:?} ({sure:.2}) in {ms:.0} ms, {gap:.0} ms after the last click", options[pick]);
         r.answers.push((options[pick].to_string(), sure, ms));
         first_seen.get_or_insert(seen);
         last_click = done;
@@ -549,6 +557,7 @@ mod tests {
     fn the_report_names_what_it_was_unsure_of() {
         let r = Report {
             answers: vec![("return a".into(), 0.9, 90.0), ("  b = 2".into(), 0.2, 110.0)],
+            backup: 1,
             read_ms: 30.0,
             reads: 3,
             elapsed: Duration::from_millis(1500),
