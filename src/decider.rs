@@ -525,6 +525,51 @@ pub fn choose(
     d
 }
 
+/// The request for one on-screen question: which of `options` answers it.
+/// `none` adds "none of these", for when the options may be something else
+/// (a menu, a cookie notice).
+pub fn choice_body(model: &str, question: &str, page: &str, options: &[&str], none: bool) -> Value {
+    let mut criteria = serde_json::Map::new();
+    for (i, o) in options.iter().enumerate() {
+        criteria.insert(format!("o{}", i + 1), json!(format!("Option {}: {}", i + 1, o.trim())));
+    }
+    if none {
+        criteria.insert("none".into(), json!("These are not answers to the question: a menu, a notice, page controls."));
+    }
+    let listed: Vec<String> = options.iter().enumerate().map(|(i, o)| format!("{}: {o}", i + 1)).collect();
+    json!({
+        "model": model,
+        "state": {"options": listed.join("\n"), "page_text": page},
+        "questions": {"answer": {
+            "type": "choice",
+            "instructions": format!(
+                "{question}\nThe `options` are in the order they are on screen and may belong together, like the \
+                 lines of one text. Read all of them, then pick the one that answers the question."
+            ),
+            "criteria": criteria,
+        }},
+    })
+}
+
+/// The answer to [`choice_body`]: the option (from 0; None for "none of
+/// these") and how sure.
+pub fn parse_choice(v: &Value, options: usize) -> Option<(Option<usize>, f64)> {
+    let a = v.get("answers")?.get("answer")?;
+    let sure = a.get("confidence")?.as_f64()?;
+    match a.get("choice")?.as_str()? {
+        "none" => Some((None, sure)),
+        k => {
+            let i = k.strip_prefix('o')?.parse::<usize>().ok()?.checked_sub(1)?;
+            (i < options).then_some((Some(i), sure))
+        }
+    }
+}
+
+/// Ask which of `options` answers `question`.
+pub fn choice(cfg: &DeciderConfig, question: &str, page: &str, options: &[&str], none: bool) -> Option<(Option<usize>, f64)> {
+    parse_choice(&ask(cfg, &choice_body(&cfg.model, question, page, options, none))?, options.len())
+}
+
 /// Below this, a heard phrase is taken as not meant for the agent.
 pub const NOT_ADDRESSED: f64 = 0.2;
 
@@ -636,6 +681,19 @@ pub fn done_call(p: Option<f64>) -> DoneCall {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_choice_keeps_the_spaces_and_reads_the_answer_back() {
+        let b = choice_body("m", "Which line has the bug?", "Snippet 1", &["def f():", "    retrun 1"], true);
+        assert_eq!(b["state"]["options"], "1: def f():\n2:     retrun 1");
+        let c = b["questions"]["answer"]["criteria"].as_object().unwrap();
+        assert!(c.len() == 3 && c.contains_key("none"));
+        let said = |k: &str| json!({"answers": {"answer": {"choice": k, "confidence": 0.9}}});
+        assert_eq!(parse_choice(&said("o2"), 2), Some((Some(1), 0.9)));
+        assert_eq!(parse_choice(&said("none"), 2), Some((None, 0.9)));
+        assert_eq!(parse_choice(&said("o3"), 2), None, "no such option");
+        assert_eq!(parse_choice(&said("o0"), 2), None);
+    }
+
     #[test]
     fn no_blind_aim_when_the_target_is_not_seen() {
         let a = Answer { pick: Some((Pick::Aim, 0.88)), visible: Some(0.1), found: None };

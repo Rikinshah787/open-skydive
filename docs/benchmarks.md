@@ -10,6 +10,7 @@ listed too, so nobody has to try them again.
 - [Clicks on named controls](#clicks-on-named-controls)
 - [Acting without narrating](#acting-without-narrating)
 - [Reaction speed: the reflex engine](#reaction-speed-the-reflex-engine)
+- [Questions against the clock: quickfire](#questions-against-the-clock-quickfire)
 - [Live call latency](#live-call-latency)
 - [The advisor model](#the-advisor-model)
 - [Ideas that did not help](#ideas-that-did-not-help)
@@ -181,6 +182,42 @@ input 0.07 ms. This is not a like-for-like comparison: the reflex engine reacts
 locally, and the model only sets its goal. The point is architectural:
 anything that needs a reaction should not wait for a model round trip.
 
+## Questions against the clock: quickfire
+
+[`bench/bugs.html`](../bench/bugs.html) shows one code snippet at a time, and you
+click the line with the bug. After each answer it waits 350 ms, as quiz pages
+do, and it times the whole round itself. The 40 snippets in
+[`bench/bugs.json`](../bench/bugs.json) (20 JavaScript, 20 Python) were written
+for this repo.
+
+The model sets the question once with the `quickfire` tool. Local code then
+reads the options from Accessibility, asks the decision model (Jev) which one
+answers the question, clicks it, and waits for the next.
+
+Measured on 2026-12-20 in Chrome 159, real clicks, the page as the judge:
+
+| Round (20 snippets) | Right | Round time | Of that, the page's own pauses | Question seen → clicked |
+|---|---:|---:|---:|---:|
+| JavaScript, order 2 | **20/20** | 9.03 s | 7.00 s | 71 ms |
+| JavaScript, order 3 | **20/20** | 9.18 s | 7.00 s | 82 ms |
+| Python, order 2 | 18/20 | 8.88 s | 7.00 s | 67 ms |
+| Python, order 3 | 18/20 | 9.28 s | 7.00 s | 84 ms |
+
+- **Where the time goes.** Reading the page takes 1–2 ms and the decision about
+  70 ms. The other 30 ms or so per question is the browser showing the change.
+- **What it gets wrong.** Asked off screen, the decision model finds 37–38 of the
+  40. It misses a wrongly indented line, which it is unsure of, and an `or` that
+  should be `and`, which it is sure of. The tool's report lists the answers it
+  was under 50% sure of, so that list doesn't catch everything.
+- **Indentation matters a little.** With the spaces stripped it found 37 in both
+  runs, and 38 with them. Asking twice in different words gained nothing.
+- **What it won't press.** The page ends with a decoy "Submit score" button.
+  quickfire stays inside the group of options it started on and never presses
+  a button that sends, submits or buys. The decoy was not pressed in any run.
+
+Limits: macOS only, needs `[decider]` set up, and the options must be readable
+through Accessibility (not drawn on a canvas).
+
 ## Live call latency
 
 Gemini Live (`gemini-4-live`), all tools loaded:
@@ -260,6 +297,12 @@ PROBE_FRAME=shot.jpg PROBE_ASK="Click the Polish button." \
 # The advisor on a screenshot
 PROBE_FRAME=shot.jpg PROBE_ASK="polish my draft" \
   cargo test --release advisor_probe -- --ignored --nocapture
+
+# Questions against the clock (needs Accessibility and [decider]; clicks for real)
+python3 -m http.server 8123 --bind 127.0.0.1 --directory bench &
+open -a "Google Chrome" "http://localhost:8123/bugs.html?lang=js&seed=2"
+sleep 5; cargo run --release -- --quickfire \
+  "One line of this code has a bug: a syntax error, a crash, or a wrong result. Which line must change to fix it?" Start
 
 # Reflex engine (needs Screen Recording + Accessibility)
 cargo run --release -- --bench-reflex --seconds 30
