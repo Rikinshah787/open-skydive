@@ -635,7 +635,10 @@ fn layout_is_us(devices_json: &str, device: &str) -> Option<bool> {
 /// Latin letters (apps fall back to the Latin keysym), but wrong on other
 /// Latin layouts, where the app sees a different shortcut. The keymap is
 /// split into the base name (before " (") and the variant (inside the
-/// parentheses, possibly absent); anything unknown fails closed.
+/// parentheses, possibly absent); anything unknown fails closed, including an
+/// unknown variant of a known layout: "Polish" is fine, "Polish (Germany, no
+/// dead keys)" is QWERTZ. Checked against the key positions in
+/// xkeyboard-config's symbols files.
 fn combo_safe_layout(keymap: &str) -> bool {
     // Non-Latin scripts: no Latin letters to move, so combos fall back to
     // the Latin keysym in apps and are safe.
@@ -677,7 +680,8 @@ fn combo_safe_layout(keymap: &str) -> bool {
         "Dhivehi",
         "Korean",
     ];
-    // Bases whose letters sit in the US positions.
+    // Bases whose letters sit in the US positions, on their own or with a
+    // variant made only of `KEEPS_POSITIONS` parts.
     const US_POSITIONS: [&str; 31] = [
         "English",
         "Spanish",
@@ -711,8 +715,90 @@ fn combo_safe_layout(keymap: &str) -> bool {
         "Afrikaans",
         "Swahili",
     ];
-    // Variants that move the letters, and the Turkish F variant: never safe.
-    const MOVED: [&str; 8] = [
+    // The comma-separated parts of variants that leave the letters alone.
+    const KEEPS_POSITIONS: [&str; 67] = [
+        // Countries and languages.
+        "us",
+        "uk",
+        "australia",
+        "brazil",
+        "cameroon",
+        "canada",
+        "ghana",
+        "gillbt",
+        "india",
+        "kenya",
+        "latin",
+        "latin american",
+        "mali",
+        "multilingual",
+        "new zealand",
+        "nigeria",
+        "south africa",
+        "spain",
+        "tanzania",
+        // Keyboards and systems.
+        "abc",
+        "ansi",
+        "ibm",
+        "ibm 142",
+        "ibm/lenovo thinkpad",
+        "iso",
+        "macbook pro",
+        "macintosh",
+        "oadg 109a",
+        "sun type 6",
+        "sun type 6/7",
+        "us map",
+        "windows",
+        // Dead keys, symbols and digits.
+        "alt.",
+        "alt. intl.",
+        "altgr unicode combining",
+        "apostrophe",
+        "dead quotes",
+        "dead tilde",
+        "euro on 5",
+        "extended",
+        "intl.",
+        "no dead keys",
+        "sun dead keys",
+        "symbolic",
+        "the divide/multiply toggle the layout",
+        "tilde",
+        "western european altgr dead keys",
+        "with altgr dead keys",
+        "with altgr overrides",
+        "with dead keys",
+        "with middle-dot l",
+        "with rupee",
+        // Editions.
+        "adapted",
+        "alt-q",
+        "british keyboard",
+        "classic",
+        "legacy",
+        "standard",
+        "unicodeexpert",
+        // Another script: no Latin letters to move.
+        "arab melayu",
+        "arab pegon",
+        "baybayin",
+        "extended phonetic",
+        "kana",
+        "modern cyrillic",
+        "phonetic",
+        "qwerty",
+    ];
+    // Variants that would pass by their parts but do move letters.
+    const EXCEPTIONS: [&str; 3] = [
+        "Italian (Macintosh)", // W and Z swapped
+        "Romanian (Windows)",  // QWERTZ
+        "Sinhala (US)",        // D on Q
+    ];
+    // Variants that move the letters whatever the base, and the Turkish F
+    // variant: never safe.
+    const MOVED: [&str; 10] = [
         "dvorak",
         "colemak",
         "workman",
@@ -721,7 +807,12 @@ fn combo_safe_layout(keymap: &str) -> bool {
         "bépo",
         "azerty",
         "qwertz",
+        "capewell",
+        "germany", // "Russian (Germany, phonetic)": QWERTZ underneath
     ];
+    if EXCEPTIONS.contains(&keymap) {
+        return false;
+    }
     let (base, variant) = match keymap.split_once(" (") {
         Some((base, rest)) => (base, rest.strip_suffix(')').unwrap_or(rest)),
         None => (keymap, ""),
@@ -744,6 +835,7 @@ fn combo_safe_layout(keymap: &str) -> bool {
         return true;
     }
     US_POSITIONS.contains(&base)
+        && (variant.is_empty() || variant.split(", ").all(|part| KEEPS_POSITIONS.contains(&part)))
 }
 
 /// A fresh `hyprctl devices -j` read: the virtual keyboard's active keymap,
@@ -1824,6 +1916,44 @@ mod tests {
         assert!(!combo_safe_layout("German (no dead keys)"));
         assert!(!combo_safe_layout("Czech"));
         assert!(!combo_safe_layout("Serbian (Latin)"));
+        // Variants of US-position layouts that move the letters anyway.
+        for moved in [
+            "English (Carpalx)",
+            "English (3l)",
+            "Esperanto (Portugal, Nativo)",
+            "Filipino (Capewell-QWERF 2006, Latin)",
+            "Finnish (DAS)",
+            "Italian (Macintosh)",
+            "Latvian (Modern Latin)",
+            "Latvian (ergonomic, ŪGJRMV)",
+            "Lithuanian (LEKP)",
+            "Lithuanian (Ratise)",
+            "Polish (Germany, no dead keys)",
+            "Portuguese (Brazil, Nativo)",
+            "Romanian (Germany)",
+            "Romanian (Windows)",
+            "Russian (Germany, phonetic)",
+            "Turkish (E)",
+            "Turkish (Germany)",
+            "Vietnamese (AÐERTY)",
+            "Vietnamese (France)",
+            "English (some new variant)",
+        ] {
+            assert!(!combo_safe_layout(moved), "{moved}");
+        }
+        // Variants that only change symbols or dead keys.
+        for kept in [
+            "English (US, intl., with dead keys)",
+            "English (UK, extended, Windows)",
+            "Italian (Windows)",
+            "Polish (legacy)",
+            "Portuguese (Brazil, IBM/Lenovo ThinkPad, no dead keys)",
+            "Spanish (Latin American)",
+            "Turkish (Alt-Q)",
+            "Vietnamese (US)",
+        ] {
+            assert!(combo_safe_layout(kept), "{kept}");
+        }
         // A variant that says QWERTY keeps the US positions.
         assert!(combo_safe_layout("Czech (QWERTY)"));
         assert!(combo_safe_layout("Hungarian (QWERTY)"));
