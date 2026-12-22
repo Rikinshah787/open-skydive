@@ -90,7 +90,10 @@ pub fn parse(src: &str) -> Vec<Block> {
 fn heading(t: &str) -> Option<Block> {
     let level = t.chars().take_while(|c| *c == '#').count();
     if (1..=6).contains(&level) && t[level..].starts_with(' ') {
-        Some(Block::Heading(level, t[level..].trim().trim_end_matches('#').trim().to_string()))
+        let text = t[level..].trim_end();
+        let without_closing = text.trim_end_matches('#');
+        let text = if without_closing.ends_with([' ', '\t']) { without_closing } else { text };
+        Some(Block::Heading(level, text.trim().to_string()))
     } else {
         None
     }
@@ -377,6 +380,13 @@ mod tests {
     #[test]
     fn unfinished_fence_is_code() {
         assert_eq!(parse("```py\nprint(1)"), vec![Block::Code { lang: "py".into(), code: "print(1)".into() }]);
+    }
+
+    #[test]
+    fn heading_preserves_attached_hashes() {
+        assert_eq!(parse("# Notes on C#"), vec![Block::Heading(1, "Notes on C#".into())]);
+        assert_eq!(parse("## Notes on C# ###"), vec![Block::Heading(2, "Notes on C#".into())]);
+        assert_eq!(parse("# ###"), vec![Block::Heading(1, String::new())]);
     }
 
     #[test]
