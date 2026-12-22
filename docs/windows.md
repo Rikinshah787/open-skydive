@@ -29,8 +29,8 @@ Open Skydive builds and runs on Windows 10 and 11. Everything it does through cr
 | **Keeping the PC awake during a task** | Not done. | Step 6 |
 | **Reading web pages** | The page tool uses AppleScript on macOS and fails on Windows. | Step 7 |
 | **Speech to text on the PC** | Needs a speech server and key for now. | Step 8 |
-| **MCP server for other agents** | `open-skydive --mcp` talks to the app over a Unix socket, so on Windows it stops with "--mcp needs Unix sockets" and Claude Code or Cursor can't drive the app yet. | Step 10 |
 | **Installer** | Build from source. | Step 9 |
+| **MCP server for other agents** | `open-skydive --mcp` talks to the app over a Unix socket, so on Windows it stops with "--mcp needs Unix sockets" and Claude Code or Cursor can't drive the app yet. | Step 10 |
 
 The virtual display for a closed lid and the computer's sound on the phone are macOS-only.
 
