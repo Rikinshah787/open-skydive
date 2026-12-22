@@ -131,6 +131,7 @@ pub fn inline(s: &str) -> Vec<(Span, String)> {
     let mut plain = String::new();
     let chars: Vec<char> = s.chars().collect();
     let mut i = 0;
+    let mut links_remaining = true;
     let find = |from: usize, pat: &[char]| -> Option<usize> {
         (from..chars.len().saturating_sub(pat.len() - 1)).find(|&j| chars[j..j + pat.len()] == *pat)
     };
@@ -168,13 +169,16 @@ pub fn inline(s: &str) -> Vec<(Span, String)> {
             i = end + 1;
             continue;
         }
-        if c == '['
-            && let Some(close) = find(i + 1, &[']', '('])
-            && let Some(end) = find(close + 2, &[')'])
-        {
-            push(&mut out, &mut plain, Span::Link, chars[i + 1..close].iter().collect());
-            i = end + 1;
-            continue;
+        if c == '[' && links_remaining {
+            if let Some(close) = find(i + 1, &[']', '('])
+                && let Some(end) = find(close + 2, &[')'])
+            {
+                push(&mut out, &mut plain, Span::Link, chars[i + 1..close].iter().collect());
+                i = end + 1;
+                continue;
+            }
+            // A later opening bracket cannot complete a link in this suffix either.
+            links_remaining = false;
         }
         plain.push(c);
         i += 1;
@@ -390,5 +394,21 @@ mod tests {
         assert_eq!(s[1].1, "b");
         assert_eq!(s[7].1, "e");
         assert!(s.last().unwrap().1.contains("2*3 snake_case"));
+    }
+
+    #[test]
+    fn inline_preserves_incomplete_links() {
+        assert_eq!(
+            inline("[first](one) [第二](two) [draft](unfinished [tail **bold**"),
+            vec![
+                (Span::Link, "first".into()),
+                (Span::Plain, " ".into()),
+                (Span::Link, "第二".into()),
+                (Span::Plain, " [draft](unfinished [tail ".into()),
+                (Span::Bold, "bold".into()),
+            ],
+        );
+        let no_destination = "[草稿 ".repeat(512);
+        assert_eq!(inline(&no_destination), vec![(Span::Plain, no_destination)]);
     }
 }
