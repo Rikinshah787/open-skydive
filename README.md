@@ -529,6 +529,8 @@ cargo run --release -- --bench-reflex --seconds 30    # the reflex engine plays 
 
 Issues and pull requests are welcome, especially Windows support (the steps are in [#121](https://github.com/Rikinshah787/open-skydive/issues/121)), more Linux desktops (see [docs/linux.md](docs/linux.md)), acoustic echo cancellation for live mode, new skills, and benchmark results from other machines. Run `cargo test` and `cargo clippy --all-targets` before sending a change.
 
+Found a security problem? Please report it privately, as [SECURITY.md](SECURITY.md) explains, not in a public issue.
+
 If Open Skydive is useful to you, a ⭐ helps other people find it.
 
 ### Contributors

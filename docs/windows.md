@@ -16,7 +16,7 @@ Open Skydive builds and runs on Windows 10 and 11. Everything it does through cr
 | **Spoken replies** | The Windows voice through PowerShell (`System.Speech`), or any OpenAI-compatible `/audio/speech` server. |
 | **Speech to text** | Any OpenAI-compatible `/audio/transcriptions` server (the default engine on Windows). |
 | **Opening apps, links and files** | `cmd /C start` and Explorer. |
-| **Models, skills, MCP tools and the phone page** | The same code as on macOS: it can use MCP servers' tools. The phone page plays no computer sound on Windows. |
+| **Models, skills, MCP tools and the phone page** | The same code as on macOS: it can use MCP servers' tools. The phone page finds Tailscale in Program Files or on the PATH, and plays no computer sound on Windows. |
 
 ## Not yet on Windows
 
