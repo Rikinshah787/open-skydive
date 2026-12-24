@@ -490,12 +490,13 @@ impl TaskApp {
                 });
             }
             "form" => {
+                // Fixed sizes: in a grid, text fields shrink to a few letters.
                 egui::Grid::new("form").spacing(vec2(16.0, 14.0)).show(ui, |ui| {
                     ui.label("Name");
-                    ui.add(egui::TextEdit::singleline(&mut self.name).desired_width(320.0));
+                    ui.add_sized([320.0, 32.0], egui::TextEdit::singleline(&mut self.name));
                     ui.end_row();
                     ui.label("Email");
-                    ui.add(egui::TextEdit::singleline(&mut self.email).desired_width(320.0));
+                    ui.add_sized([320.0, 32.0], egui::TextEdit::singleline(&mut self.email));
                     ui.end_row();
                 });
                 ui.add_space(10.0);
