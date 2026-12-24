@@ -227,7 +227,22 @@ fn loose_call(body: &str) -> Option<(String, Value)> {
     if rest.contains("<arg_key>") {
         let mut args = serde_json::Map::new();
         for part in rest.split("<arg_key>").skip(1) {
-            let (key, after) = part.split_once("</arg_key>")?;
+            // `<arg_key>summary":"Done."}</arg_value>`: the key ran into a
+            // JSON-style value.
+            let (key, after) = match part.split_once("</arg_key>") {
+                Some(kv) => kv,
+                None => {
+                    let (k, v) = part.split_once("\":")?;
+                    let v = v.trim().trim_end_matches("</arg_value>").trim_end_matches('}').trim();
+                    let v = v.strip_prefix('"').unwrap_or(v);
+                    let v = v.strip_suffix('"').unwrap_or(v);
+                    // More JSON or another call inside: too garbled to guess.
+                    if v.contains(['{', '[']) || v.contains("<tool_call>") {
+                        return None;
+                    }
+                    (k, v)
+                }
+            };
             let key = key.trim();
             // The opening <arg_value> is sometimes left out.
             let after = after.trim_start();
@@ -430,6 +445,15 @@ mod loose_tests {
         assert_eq!(c[0].args, json!({"x1": 329, "x2": 848, "y1": 322, "y2": 358}));
         let c = calls(r#"click<arg_key>target</arg_key> "Appearance tab"</arg_value><arg_key>x</arg_key> 412</arg_value><arg_key>y</arg_key> 215</arg_value>"#);
         assert_eq!(c[0].args, json!({"target": "Appearance tab", "x": 412, "y": 215}));
+    }
+
+    #[test]
+    fn reads_a_key_that_ran_into_its_value() {
+        let c = calls(r#"done<arg_key>summary":"Clicked + four times so the counter reads 4."}</arg_value>"#);
+        assert_eq!(c[0].name, "done");
+        assert_eq!(c[0].args, json!({"summary": "Clicked + four times so the counter reads 4."}));
+        let c = calls(r#"done<arg_key>summary":"Typed "Lunch at noon?" and sent it.</arg_value>"#);
+        assert_eq!(c[0].args, json!({"summary": "Typed \"Lunch at noon?\" and sent it."}));
     }
 
     #[test]
