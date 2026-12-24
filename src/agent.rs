@@ -67,6 +67,10 @@ enum Ev {
     Thinking(String),
     Call(ToolCall),
     Done(Result<Turn>, Box<dyn ChatModel>),
+    /// The call failed for a passing reason and is tried again: the note.
+    Retry(String),
+    /// Still waiting to try again (lets the worker see the turn has ended).
+    Waiting,
 }
 
 /// What an executed action means for the rest of the turn.
@@ -520,7 +524,7 @@ impl Agent {
                     Err(e) => {
                         let msg = format!("{e:#}");
                         // A server without function calling: answer without tools.
-                        if !specs.is_empty() && round == 0 && (msg.contains("tool") || msg.contains("function")) {
+                        if !specs.is_empty() && round == 0 && llm::tools_unsupported(&e) {
                             log::warn!("chat with tools failed, retrying without: {msg}");
                             specs.clear();
                             continue;
@@ -770,11 +774,9 @@ impl Agent {
             let (turn, executed, after) = match self.stream_turn(&brain_cfg, &system, &specs, None) {
                 Ok(r) => r,
                 Err(e) => {
-                    let msg = format!("{e:#}");
                     // Servers/models without function calling: retry the
                     // same turn with Hermes tags in plain text.
-                    let tool_problem = msg.contains("tool") || msg.contains("function");
-                    if tool_problem
+                    if llm::tools_unsupported(&e)
                         && !retried_protocol
                         && brain_cfg.tool_protocol == ToolProtocol::Native
                         && !self.force_hermes
@@ -922,14 +924,34 @@ impl Agent {
         std::thread::Builder::new().name("model-stream".into()).spawn(move || {
             let req = Request { system: &system, messages: &messages, tools: &specs };
             let tx2 = tx.clone();
-            let result = model.stream(&req, &mut |e| {
-                let ev = match e {
-                    StreamEvent::Text(t) => Ev::Text(t.to_string()),
-                    StreamEvent::Thinking(t) => Ev::Thinking(t.to_string()),
-                    StreamEvent::Call(c) => Ev::Call(c),
-                };
-                if tx2.send(ev).is_err() { Flow::Abort } else { Flow::Continue }
-            });
+            let tx3 = tx.clone();
+            let result = llm::retry::stream(
+                model.as_ref(),
+                &req,
+                &mut |e| {
+                    let ev = match e {
+                        StreamEvent::Text(t) => Ev::Text(t.to_string()),
+                        StreamEvent::Thinking(t) => Ev::Thinking(t.to_string()),
+                        StreamEvent::Call(c) => Ev::Call(c),
+                    };
+                    if tx2.send(ev).is_err() { Flow::Abort } else { Flow::Continue }
+                },
+                // Wait in short steps: a stop ends the turn, which drops
+                // the receiver, and then no further try is made.
+                &mut |r| {
+                    if tx3.send(Ev::Retry(r.note())).is_err() {
+                        return false;
+                    }
+                    let until = Instant::now() + r.wait;
+                    while Instant::now() < until {
+                        std::thread::sleep(Duration::from_millis(100));
+                        if tx3.send(Ev::Waiting).is_err() {
+                            return false;
+                        }
+                    }
+                    true
+                },
+            );
             let _ = tx.send(Ev::Done(result, model));
         })?;
 
@@ -999,6 +1021,11 @@ impl Agent {
                             return Ok((turn, executed, after));
                         }
                     }
+                    Ok(Ev::Retry(note)) => {
+                        self.shared.push_feed(FeedKind::System, note.clone());
+                        self.log("system", &note);
+                    }
+                    Ok(Ev::Waiting) => {}
                     Ok(Ev::Done(result, model)) => {
                         self.brain = Some((key, model));
                         let mut turn = result?;
