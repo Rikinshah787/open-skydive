@@ -690,6 +690,9 @@ impl Agent {
         // First frame: the feed may still be spinning up.
         self.feed.wait_newer_than(started - Duration::from_millis(300), Duration::from_secs(3));
         let mut retried_protocol = false;
+        // Empty replies asked again in this task, and the note for the next turn.
+        let mut empty_replies = 0u32;
+        let mut nudge: Option<&str> = None;
 
         for _ in 0..cfg.behavior.max_turns.max(1) {
             self.drain_commands();
@@ -740,6 +743,9 @@ impl Agent {
                 } else {
                     format!("The user says (newest instruction, it takes priority): {p}")
                 }));
+            }
+            if let Some(n) = nudge.take() {
+                parts.push(Part::Text(n.to_string()));
             }
             if use_eyes {
                 let desc = self.describe_screen(cfg, &frames)?;
@@ -816,6 +822,19 @@ impl Agent {
             self.trim_history();
 
             self.drain_commands();
+            if ask_again_after_empty(&Reply {
+                text: &narration,
+                ran: executed.len(),
+                aborted: turn.aborted,
+                goes_on: after == After::Continue,
+                user_said_more: !self.pending.is_empty(),
+                asked_before: empty_replies,
+            }) {
+                empty_replies += 1;
+                log::warn!("the model replied with nothing; asking again ({empty_replies} of {EMPTY_RETRIES})");
+                nudge = Some(EMPTY_NUDGE);
+                continue;
+            }
             let mut more_from_user = !self.pending.is_empty();
             let ending = matches!(after, After::Finish | After::WaitUser)
                 || (after == After::Continue && executed.is_empty() && !turn.aborted);
@@ -3059,6 +3078,62 @@ fn typed_result(text: &str) -> String {
             e.map(|e| e.describe()).unwrap_or_else(|| "nothing".into())
         ),
         ax::Typed::Unknown => "ok".into(),
+    }
+}
+
+/// How many empty replies in a task are asked again before it ends.
+const EMPTY_RETRIES: u32 = 2;
+/// What the model is told after an empty reply.
+const EMPTY_NUDGE: &str = "Your last reply was empty: no text and no tool call, so nothing was done. \
+    Look at the screen and continue the task with a tool call, or call done if it is finished.";
+
+/// One model reply, as far as deciding whether to ask again goes.
+struct Reply<'a> {
+    text: &'a str,
+    /// Tool calls that ran.
+    ran: usize,
+    aborted: bool,
+    /// The turn neither finished, waits for the user, nor was interrupted.
+    goes_on: bool,
+    user_said_more: bool,
+    asked_before: u32,
+}
+
+/// An empty reply (no words, no action) would end the task with nothing
+/// done, which reads as a quiet failure: some models sometimes return only
+/// their reasoning. Ask again, a couple of times per task. A reply with
+/// words and no action is an answer, and still ends the task.
+fn ask_again_after_empty(r: &Reply) -> bool {
+    r.text.trim().is_empty()
+        && r.ran == 0
+        && !r.aborted
+        && r.goes_on
+        && !r.user_said_more
+        && r.asked_before < EMPTY_RETRIES
+}
+
+#[cfg(test)]
+mod empty_reply_tests {
+    use super::*;
+
+    fn empty() -> Reply<'static> {
+        Reply { text: " \n", ran: 0, aborted: false, goes_on: true, user_said_more: false, asked_before: 0 }
+    }
+
+    #[test]
+    fn an_empty_reply_is_asked_again_twice_per_task() {
+        assert!(ask_again_after_empty(&empty()));
+        assert!(ask_again_after_empty(&Reply { asked_before: 1, ..empty() }));
+        assert!(!ask_again_after_empty(&Reply { asked_before: EMPTY_RETRIES, ..empty() }));
+    }
+
+    #[test]
+    fn answers_actions_stops_and_new_words_are_left_alone() {
+        assert!(!ask_again_after_empty(&Reply { text: "It is 3 pm.", ..empty() }), "an answer ends the task");
+        assert!(!ask_again_after_empty(&Reply { ran: 1, ..empty() }));
+        assert!(!ask_again_after_empty(&Reply { aborted: true, ..empty() }));
+        assert!(!ask_again_after_empty(&Reply { goes_on: false, ..empty() }), "done or interrupted");
+        assert!(!ask_again_after_empty(&Reply { user_said_more: true, ..empty() }), "the user's words go first");
     }
 }
 
