@@ -863,12 +863,10 @@ impl Agent {
         }
         let first = self.history[0].without_images();
         let mut tail = self.history.split_off(start);
+        let done = done_steps(&self.history[1..]);
         self.history.clear();
         self.history.push(first);
-        self.history.push(Message::Assistant {
-            text: "(earlier steps omitted)".into(),
-            calls: vec![],
-        });
+        self.history.push(Message::Assistant { text: done, calls: vec![] });
         self.history.append(&mut tail);
     }
 
@@ -3034,6 +3032,145 @@ fn typed_result(text: &str) -> String {
             e.map(|e| e.describe()).unwrap_or_else(|| "nothing".into())
         ),
         ax::Typed::Unknown => "ok".into(),
+    }
+}
+
+/// How the note that stands for trimmed steps begins.
+const DONE_HEAD: &str = "Steps already done in this task, oldest first (the details were trimmed):";
+/// The most steps the note lists; older ones are only counted.
+const DONE_MAX: usize = 60;
+
+/// The note that replaces trimmed messages: each action that ran, with its
+/// result, so a long task doesn't repeat or forget what it already did.
+/// It carries over the steps of the note an earlier trim left.
+fn done_steps(dropped: &[Message]) -> String {
+    let mut earlier = 0usize;
+    let mut steps: Vec<String> = Vec::new();
+    let mut results: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    for m in dropped {
+        if let Message::ToolResult { call_id, text, .. } = m {
+            results.insert(call_id, text);
+        }
+    }
+    for m in dropped {
+        let Message::Assistant { text, calls } = m else { continue };
+        if let Some(rest) = text.strip_prefix(DONE_HEAD) {
+            for line in rest.lines() {
+                if let Some(n) = line.strip_prefix("(and ").and_then(|l| l.split(' ').next()) {
+                    earlier += n.parse::<usize>().unwrap_or(0);
+                } else if line.starts_with("- ") {
+                    steps.push(line.to_string());
+                }
+            }
+            continue;
+        }
+        for c in calls {
+            let args = if c.args.as_object().is_some_and(|o| o.is_empty()) || c.args.is_null() {
+                String::new()
+            } else {
+                format!(" {}", clip_chars(&c.args.to_string(), 100))
+            };
+            let result = results
+                .get(c.id.as_str())
+                .map(|r| clip_chars(r.lines().next().unwrap_or("").trim(), 100))
+                .unwrap_or_else(|| "(no result)".into());
+            steps.push(format!("- {}{args} → {result}", c.name));
+        }
+    }
+    if steps.is_empty() && earlier == 0 {
+        return "(earlier steps omitted)".into();
+    }
+    if steps.len() > DONE_MAX {
+        earlier += steps.len() - DONE_MAX;
+        steps.drain(..steps.len() - DONE_MAX);
+    }
+    let mut out = DONE_HEAD.to_string();
+    if earlier > 0 {
+        out.push_str(&format!("\n(and {earlier} earlier steps)"));
+    }
+    for s in steps {
+        out.push('\n');
+        out.push_str(&s);
+    }
+    out
+}
+
+/// At most `max` characters, with "…" if cut.
+fn clip_chars(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((i, _)) => format!("{}…", &s[..i]),
+        None => s.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod done_steps_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn call(id: &str, name: &str, args: serde_json::Value, result: &str) -> [Message; 2] {
+        [
+            Message::Assistant {
+                text: "Doing it.".into(),
+                calls: vec![ToolCall { id: id.into(), name: name.into(), args }],
+            },
+            Message::ToolResult { call_id: id.into(), name: name.into(), text: result.into() },
+        ]
+    }
+
+    #[test]
+    fn lists_each_action_with_its_result() {
+        let mut m = vec![Message::user_text("frame")];
+        m.extend(call("1", "open_app", json!({"name": "Blender"}), "ok: Blender is in front\nmore detail"));
+        m.extend(call("2", "key", json!({}), "ok"));
+        let note = done_steps(&m);
+        assert_eq!(
+            note,
+            format!("{DONE_HEAD}\n- open_app {{\"name\":\"Blender\"}} → ok: Blender is in front\n- key → ok")
+        );
+    }
+
+    #[test]
+    fn a_second_trim_keeps_the_first_note_s_steps() {
+        let mut m = vec![Message::user_text("frame")];
+        m.extend(call("1", "click", json!({"x": 1, "y": 2}), "ok"));
+        let first = done_steps(&m);
+        let mut again = vec![Message::Assistant { text: first, calls: vec![] }, Message::user_text("frame")];
+        again.extend(call("2", "scroll", json!({"dy": -3}), "ok"));
+        let note = done_steps(&again);
+        let lines: Vec<&str> = note.lines().collect();
+        assert_eq!(lines, vec![DONE_HEAD, "- click {\"x\":1,\"y\":2} → ok", "- scroll {\"dy\":-3} → ok"]);
+    }
+
+    #[test]
+    fn long_tasks_keep_the_newest_steps_and_count_the_rest() {
+        let mut m = Vec::new();
+        for i in 0..(DONE_MAX + 5) {
+            m.extend(call(&i.to_string(), "click", json!({"x": i}), "ok"));
+        }
+        let note = done_steps(&m);
+        assert!(note.contains("\n(and 5 earlier steps)\n"));
+        assert_eq!(note.lines().filter(|l| l.starts_with("- ")).count(), DONE_MAX);
+        assert!(note.ends_with(&format!("- click {{\"x\":{}}} → ok", DONE_MAX + 4)));
+        // Trimmed again: the count adds up.
+        let mut again = vec![Message::Assistant { text: note, calls: vec![] }];
+        again.extend(call("z", "key", json!({"combo": "cmd+s"}), "ok"));
+        assert!(done_steps(&again).contains("(and 6 earlier steps)"));
+    }
+
+    #[test]
+    fn long_arguments_and_results_are_cut() {
+        let long = "a".repeat(500);
+        let m = call("1", "type_text", json!({"text": long}), &"b".repeat(500));
+        let note = done_steps(&m);
+        let line = note.lines().nth(1).unwrap();
+        assert!(line.chars().count() < 230, "{}", line.len());
+        assert_eq!(line.matches('…').count(), 2);
+    }
+
+    #[test]
+    fn nothing_ran_keeps_the_old_note() {
+        assert_eq!(done_steps(&[Message::user_text("frame")]), "(earlier steps omitted)");
     }
 }
 
