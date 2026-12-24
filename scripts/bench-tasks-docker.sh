@@ -58,10 +58,13 @@ fi
 } > "$work/config/config.toml"
 
 docker build -q -t open-skydive-bench "$root/bench/tasks" > /dev/null
+# One build cache per checkout: every checkout is /src inside, so a shared
+# cache could take another checkout's newer build for this one's.
+cache="osk-bench-target-$(printf '%s' "$root" | cksum | cut -d' ' -f1)"
 
 docker run --rm --init \
   -v "$root":/src \
-  -v osk-bench-target:/src/target \
+  -v "$cache":/src/target \
   -v osk-bench-cargo:/usr/local/cargo/registry \
   -v "$work/config":/bench-config \
   -v "$key_file":/run/bench/model.key:ro \
