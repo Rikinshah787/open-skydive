@@ -22,6 +22,7 @@ Talk or type. It sees your screen, clicks, types and talks back, and you can run
 
 ## What's new
 
+- **Dec 23: A busy model server no longer ends the task.** When the server answers busy or overloaded (429, 529), has a server error, or drops the connection before replying, it tries again up to three times (after 1, 2 and 4 s, or the wait the server asks for) and says so in the chat. Stop still stops it at once.
 - **Dec 22: Windows, early.** It builds, lints and tests on Windows in CI, and the chat shows Ctrl shortcuts there. It sees the screen only as an image for now: [docs/windows.md](docs/windows.md) says what works, and [#121](https://github.com/Rikinshah787/open-skydive/issues/121) is the plan.
 - **Dec 21: Linux reads the screen's controls.** On Linux, AT-SPI now gives it the same named buttons and fields as macOS Accessibility in the focused window, through one shared core ([#110](https://github.com/Rikinshah787/open-skydive/pull/110)).
 - **Dec 21: Terminal guard.** It can show each terminal command before running it, with a countdown or waiting for your OK. Off by default: **Settings › Behavior › Terminal commands**.

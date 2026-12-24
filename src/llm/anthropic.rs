@@ -154,7 +154,18 @@ impl ChatModel for Anthropic {
             };
             let mut flow = Flow::Continue;
             match v["type"].as_str().unwrap_or("") {
-                "error" => bail!("model error: {}", v["error"]["message"].as_str().unwrap_or("unknown")),
+                "error" => {
+                    let message = format!("model error: {}", v["error"]["message"].as_str().unwrap_or("unknown"));
+                    // The same errors can come inside the stream instead of
+                    // as a status; give them theirs so they are tried again.
+                    let status = match v["error"]["type"].as_str().unwrap_or("") {
+                        "overloaded_error" => 529,
+                        "rate_limit_error" => 429,
+                        "api_error" => 500,
+                        _ => bail!(message),
+                    };
+                    return Err(anyhow::Error::new(super::retry::HttpError { status, retry_after: None, message }));
+                }
                 "content_block_start" => {
                     let idx = v["index"].as_u64().unwrap_or(0);
                     let cb = &v["content_block"];
