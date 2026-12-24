@@ -11,8 +11,8 @@
 //!   the window writes what was done, and whether that passes, to FILE.
 //!
 //! The model and its settings come from the usual config. Each run keeps
-//! its transcripts, timings and usage in a fresh data folder, so runs don't
-//! learn from each other and your own history is left alone.
+//! its transcripts, timings and usage in its own folder beside the results,
+//! so runs don't learn from each other and your own history is left alone.
 //!
 //! It drives the real mouse and keyboard: on a Mac, keep your hands off
 //! while it runs (moving the mouse pauses the agent). In a container, see
@@ -144,10 +144,15 @@ fn bench_tasks(o: Opts) -> Result<()> {
         bail!("Screen Recording permission is missing for this terminal. Grant it in System Settings → Privacy & Security → Screen Recording, then run again.");
     }
     let results_dir = Config::data_dir().join("bench");
+    let started = chrono::Local::now();
+    // The run's own folder: the screen as each task ended, and the agent's
+    // transcripts (its data folder), to see why a task failed.
+    let shots = results_dir.join(format!("tasks-{}", started.format("%Y%m%d-%H%M%S")));
+    std::fs::create_dir_all(&shots)?;
     let scratch = std::env::temp_dir().join(format!("open-skydive-bench-{}", std::process::id()));
     std::fs::create_dir_all(&scratch)?;
     // SAFETY: no other thread runs yet; everything after reads the new value.
-    unsafe { std::env::set_var("OPEN_SKYDIVE_DATA_DIR", scratch.join("data")) };
+    unsafe { std::env::set_var("OPEN_SKYDIVE_DATA_DIR", shots.join("data")) };
 
     let mut cfg = Config::load()?;
     cfg.behavior.max_turns = o.max_turns;
@@ -173,10 +178,6 @@ fn bench_tasks(o: Opts) -> Result<()> {
         .filter(|t| o.only.as_ref().is_none_or(|ids| ids.iter().any(|i| i == t.id)))
         .collect();
     let exe = std::env::current_exe().context("finding our own executable")?;
-    let started = chrono::Local::now();
-    // The screen as each task ended, to see why one failed.
-    let shots = results_dir.join(format!("tasks-{}", started.format("%Y%m%d-%H%M%S")));
-    std::fs::create_dir_all(&shots)?;
     let mut outcomes = Vec::new();
     for round in 0..o.repeat {
         for t in &tasks {
@@ -205,7 +206,7 @@ fn bench_tasks(o: Opts) -> Result<()> {
     std::fs::create_dir_all(&results_dir)?;
     let path = results_dir.join(format!("tasks-{}.json", started.format("%Y%m%d-%H%M%S")));
     std::fs::write(&path, serde_json::to_string_pretty(&report)?)?;
-    println!("saved {} (screens in {})", path.display(), shots.display());
+    println!("saved {} (screens and transcripts in {})", path.display(), shots.display());
     let _ = std::fs::remove_dir_all(&scratch);
     Ok(())
 }
@@ -477,6 +478,10 @@ impl TaskApp {
                         }
                     }
                 });
+                // Like a real button, a press shows that it happened.
+                if let Some(b) = self.pressed.last() {
+                    ui.label(format!("You pressed {b}."));
+                }
             }
             "type" => {
                 ui.horizontal(|ui| {
