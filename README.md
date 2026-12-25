@@ -271,13 +271,14 @@ cargo test --release live_gemini -- --ignored --nocapture             # live mod
 
 ## Under the hood
 
-Open Skydive is one Rust binary built around a shared screen feed and a single action executor. Three engines sit on top of it, chosen by how fast the task needs to react:
+Open Skydive is one Rust binary built around a shared screen feed and a single action executor. Four engines sit on top of it, chosen by how fast the task needs to react:
 
 | Engine | Reacts in | Use it for | Model |
 |---|---|---|---|
 | **Agent loop** | about a second per step | multi-step tasks: “reply to Sam”, “rename these files” | any chat model (vision or text + eyes) |
 | **Live** *(experimental)* | conversational, full duplex | talking through a task while it watches and acts | Gemini Live or OpenAI Realtime |
 | **Reflex** | milliseconds | anything that needs a reaction: games, “click it when it lights up” | none: runs locally |
+| **Quickfire** | about 0.1 s | the same question again and again: quizzes, sorting, “click the wrong line” | the fast decision model (Jev) |
 
 Around them:
 
@@ -408,6 +409,12 @@ Vision models name things well but point at them badly, so every click carries t
 api_key_env = "TYPESAFE_API_KEY"      # or api_key_file = "~/.config/open-skydive/typesafe.key"
 # min_confidence = 0.7                # below this, the rules decide
 # timeout_ms = 1500                   # give up and use the rules after this long
+
+[decider.backup]                      # optional: a chat model for quickfire questions Jev is unsure of
+api_key_env = "NEBIUS_API_KEY"        # or api_key_file; the question and options on screen are sent there
+# base_url = "https://api.tokenfactory.nebius.com/v1"   # any OpenAI-compatible API
+# model = "zai-org/GLM-5.2"           # did best of 23 models, see docs/benchmarks.md
+# no_thinking = true                  # false for a server that refuses chat_template_kwargs
 ```
 
 **How it is tested.** The offline tests run with `cargo test`; the four probes ask the real model and need a key:
@@ -432,7 +439,7 @@ Measured results are in [Benchmarks](#benchmarks); every run, with timings, is i
 
 Each turn is built from the newest instruction and the newest frames of the live feed (10 fps by default). The model's reply **streams**, and every tool call runs the moment its arguments are complete, while the model is still writing the rest. After each action the agent waits for the screen to settle before looking again. Models with native function calling use it; any other model can use Hermes-style `<tool_call>` tags, and text-only models can pair with a small vision model (“eyes”) that describes the screen.
 
-Tools: `click`, `move_mouse`, `drag`, `scroll`, `type_text`, `key`, `open_app`, `open_url`, `wait`, `annotate`, `clear_overlay`, `set_overlay_style`, `say`, `ask_user`, `reflex`, `done`, plus `use_skill` and any tools from connected MCP servers.
+Tools: `click`, `move_mouse`, `drag`, `scroll`, `type_text`, `key`, `open_app`, `open_url`, `wait`, `annotate`, `clear_overlay`, `set_overlay_style`, `say`, `ask_user`, `reflex`, `quickfire` (with the decision model set up), `done`, plus `use_skill` and any tools from connected MCP servers.
 
 </details>
 
@@ -504,6 +511,7 @@ cargo run --release -- --bench-reflex --seconds 30    # the reflex engine plays 
 | `advisor.rs`, `lessons.rs` | A stronger model to ask when a call is stuck; past mistakes carried into the next call |
 | `realtime/` | Gemini Live and OpenAI Realtime clients, low-latency audio playback |
 | `reflex.rs` | Local perception → action loops |
+| `quickfire.rs` | Answers one on-screen question after another |
 | `llm/` | Streaming OpenAI-compatible and Anthropic clients, Hermes tag parser |
 | `capture.rs` | Live screen feed, frame history, settle detection, fast raw stream |
 | `tools.rs`, `guard.rs`, `redact.rs` | Tool definitions, safety checks on every action, keys kept out of errors and logs |

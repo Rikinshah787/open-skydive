@@ -54,6 +54,8 @@ pub enum Action {
     Remember { note: String },
     /// Hand a fast perception→action loop to local code (see `reflex`).
     Reflex(ReflexSpec),
+    /// Answer one on-screen question after another in local code (see `quickfire`).
+    Quickfire(crate::quickfire::Spec),
 }
 
 /// An action plus the model's own judgement of whether it needs review.
@@ -109,6 +111,7 @@ impl Action {
             Action::AskUser { .. } => "Asking you".into(),
             Action::Remember { .. } => "Remembering".into(),
             Action::Reflex(spec) => spec.describe(),
+            Action::Quickfire(spec) => spec.describe(),
         }
     }
 
@@ -128,6 +131,7 @@ impl Action {
                 | Action::QuitApp { .. }
                 | Action::ComposeEmail { .. }
                 | Action::BlenderScript { .. }
+                | Action::Quickfire(_)
         ) || matches!(self, Action::Reflex(s) if s.action != ReflexAction::Move)
     }
 }
@@ -351,6 +355,32 @@ fn normalise_args(args: &Value) -> Value {
     a
 }
 
+/// The `quickfire` tool, offered when the fast decision model it needs is
+/// set up and the platform can read a page.
+pub fn quickfire_spec(cfg: &crate::config::Config) -> Option<ToolSpec> {
+    let ready = cfg!(target_os = "macos") && cfg.decider.as_ref().is_some_and(|d| d.api_key().is_some());
+    ready.then(|| ToolSpec {
+        name: "quickfire",
+        description: "Answer a run of on-screen questions at local speed: a quiz, a 'click the line with the bug' round, sorting items one after another. Each time new options show up it reads them, picks the one that answers your question and clicks it, in about 0.1 s, with no turns in between. Use it whenever the same kind of question will come up more than twice, above all against a clock. It ends when the questions stop, and never presses send, submit or buy buttons. Get to the screen just before the first question, then call it once.",
+        parameters: json!({"type": "object", "properties": {
+            "question": {"type": "string", "description": "What to pick each time, complete in itself, e.g. 'One line of this code has a bug (a syntax error, a crash or a wrong result). Which line must change to fix it?'"},
+            "start": {"type": "string", "description": "Name of the button that starts the round; it is clicked once everything is ready. Omit if the first question is already on screen."},
+            "seconds": {"type": "number", "description": "Maximum run time, up to 300 (default 120)"},
+            "max_answers": {"type": "integer", "description": "Stop after this many answers"}
+        }, "required": ["question"]}),
+    })
+}
+
+fn parse_quickfire(a: &Value) -> Result<crate::quickfire::Spec> {
+    let question = string(a, "question").filter(|q| !q.trim().is_empty());
+    Ok(crate::quickfire::Spec {
+        question: question.ok_or_else(|| anyhow!("missing string 'question' (what to pick each time)"))?,
+        start: string(a, "start").filter(|s| !s.trim().is_empty()),
+        seconds: num(a, "seconds").unwrap_or(120.0).clamp(1.0, crate::quickfire::MAX_SECONDS),
+        max_answers: num(a, "max_answers").filter(|n| *n >= 1.0).map(|n| n.round() as u32),
+    })
+}
+
 /// Arguments of the `reflex` tool. The region stays in model coordinates;
 /// the agent maps it to the screen.
 fn parse_reflex(a: &Value) -> Result<ReflexSpec> {
@@ -547,6 +577,7 @@ pub fn parse(call: &ToolCall) -> Result<Planned> {
             note: string(&a, "note").or_else(|| string(&a, "text")).ok_or_else(|| anyhow!("missing 'note'"))?,
         },
         "reflex" | "react" | "auto_click" | "watch_and_click" => Action::Reflex(parse_reflex(&a)?),
+        "quickfire" | "quick_fire" | "answer_questions" => Action::Quickfire(parse_quickfire(&a)?),
         "done" | "finish" | "complete" | "task_complete" => Action::Done {
             summary: string(&a, "summary").or_else(|| string(&a, "text")).unwrap_or_default(),
         },
@@ -674,6 +705,15 @@ mod tests {
     fn rejects_unknown_and_missing() {
         assert!(parse(&call("teleport", json!({}))).is_err());
         assert!(parse(&call("click", json!({"x": 1}))).is_err());
+    }
+
+    #[test]
+    fn parses_quickfire() {
+        let p = parse(&call("quickfire", json!({"question": "Which line has the bug?", "start": "Play", "seconds": 9000}))).unwrap();
+        assert!(p.action.is_input());
+        let Action::Quickfire(s) = p.action else { panic!("not quickfire") };
+        assert_eq!((s.start.as_deref(), s.seconds, s.max_answers), (Some("Play"), crate::quickfire::MAX_SECONDS, None));
+        assert!(parse(&call("quickfire", json!({"question": " "}))).is_err());
     }
 
     #[test]

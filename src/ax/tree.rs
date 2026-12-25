@@ -179,7 +179,12 @@ fn window_at<T: Tree>(t: &T, at: Option<(f64, f64)>) -> Option<T::Node> {
 /// The frame of the web page in the front window (its AXWebArea), in
 /// screen points: where a browser's viewport is.
 pub fn web_area<T: Tree>(t: &T) -> Option<(f64, f64, f64, f64)> {
-    let win = t.front_window()?;
+    let page = find_web_area(t, t.front_window()?)?;
+    t.frame(&page).filter(|f| f.2 > 50.0 && f.3 > 50.0)
+}
+
+/// The web page in `win`, if it shows one.
+pub fn find_web_area<T: Tree>(t: &T, win: T::Node) -> Option<T::Node> {
     let deadline = Instant::now() + Duration::from_millis(250);
     // Breadth first: the page sits a few levels down, under the toolbar.
     let mut queue = VecDeque::from([win]);
@@ -190,7 +195,7 @@ pub fn web_area<T: Tree>(t: &T) -> Option<(f64, f64, f64, f64)> {
             return None;
         }
         if t.role(&e) == "AXWebArea" {
-            return t.frame(&e).filter(|f| f.2 > 50.0 && f.3 > 50.0);
+            return Some(e);
         }
         queue.extend(t.children(&e));
     }

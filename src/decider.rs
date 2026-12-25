@@ -18,7 +18,7 @@ use base64::Engine;
 use serde_json::{Value, json};
 
 use crate::ax::{Check, Element};
-use crate::config::DeciderConfig;
+use crate::config::{BackupConfig, DeciderConfig};
 
 /// The most elements offered in one question.
 pub const MAX_OPTIONS: usize = 12;
@@ -305,14 +305,17 @@ fn client(timeout: Duration) -> &'static reqwest::blocking::Client {
 
 /// Send a request; None (logged) on any failure.
 fn ask(cfg: &DeciderConfig, body: &Value) -> Option<Value> {
-    let key = cfg.api_key()?;
-    let t = Instant::now();
     let url = format!("{}{}", cfg.base_url.trim_end_matches('/'), cfg.path);
-    let mut req = client(Duration::from_millis(cfg.timeout_ms))
+    post(&url, &cfg.api_key()?, cfg.timeout_ms, body, body.get("assets").is_some())
+}
+
+fn post(url: &str, key: &str, timeout_ms: u64, body: &Value, images: bool) -> Option<Value> {
+    let t = Instant::now();
+    let mut req = client(Duration::from_millis(timeout_ms))
         .post(url)
-        .timeout(Duration::from_millis(cfg.timeout_ms))
+        .timeout(Duration::from_millis(timeout_ms))
         .bearer_auth(key);
-    if body.get("assets").is_some() {
+    if images {
         req = req.header(IMAGES_HEADER, "true");
     }
     let res = req
@@ -525,6 +528,111 @@ pub fn choose(
     d
 }
 
+/// The request for one on-screen question: which of `options` answers it.
+/// `none` adds "none of these", for when the options may be something else
+/// (a menu, a cookie notice).
+pub fn choice_body(model: &str, question: &str, page: &str, options: &[&str], none: bool) -> Value {
+    let mut criteria = serde_json::Map::new();
+    for (i, o) in options.iter().enumerate() {
+        criteria.insert(format!("o{}", i + 1), json!(format!("Option {}: {}", i + 1, o.trim())));
+    }
+    if none {
+        criteria.insert("none".into(), json!("These are not answers to the question: a menu, a notice, page controls."));
+    }
+    let listed: Vec<String> = options.iter().enumerate().map(|(i, o)| format!("{}: {o}", i + 1)).collect();
+    json!({
+        "model": model,
+        "state": {"options": listed.join("\n"), "page_text": page},
+        "questions": {"answer": {
+            "type": "choice",
+            "instructions": format!(
+                "{question}\nThe `options` are in the order they are on screen and may belong together, like the \
+                 lines of one text. Read all of them, then pick the one that answers the question."
+            ),
+            "criteria": criteria,
+        }},
+    })
+}
+
+/// The answer to [`choice_body`]: the option (from 0; None for "none of
+/// these") and how sure.
+pub fn parse_choice(v: &Value, options: usize) -> Option<(Option<usize>, f64)> {
+    let a = v.get("answers")?.get("answer")?;
+    let sure = a.get("confidence")?.as_f64()?;
+    match a.get("choice")?.as_str()? {
+        "none" => Some((None, sure)),
+        k => {
+            let i = k.strip_prefix('o')?.parse::<usize>().ok()?.checked_sub(1)?;
+            (i < options).then_some((Some(i), sure))
+        }
+    }
+}
+
+/// Ask which of `options` answers `question`.
+pub fn choice(cfg: &DeciderConfig, question: &str, page: &str, options: &[&str], none: bool) -> Option<(Option<usize>, f64)> {
+    parse_choice(&ask(cfg, &choice_body(&cfg.model, question, page, options, none))?, options.len())
+}
+
+/// The same question for a chat model: it answers with the option's number.
+/// The wording matters: told to "pick the option", GLM-5.2 got one of the 40
+/// snippets wrong each time that it gets right with this.
+fn backup_body(b: &BackupConfig, question: &str, page: &str, options: &[&str], none: bool) -> Value {
+    let listed: Vec<String> = options.iter().enumerate().map(|(i, o)| format!("{}: {o}", i + 1)).collect();
+    let page = if page.trim().is_empty() { String::new() } else { format!("\n\nOther text on the page:\n{page}") };
+    let zero = if none { " Reply 0 if the options are a menu, a notice or page controls and not answers to the question." } else { "" };
+    let mut body = json!({
+        "model": b.model,
+        "temperature": 0,
+        "max_tokens": 6,
+        "messages": [
+            {"role": "system", "content": format!("Reply with the number only.{zero}")},
+            {"role": "user", "content": format!(
+                "{question}\n\nThe options, in the order they are on screen (they may belong together, like the lines of \
+                 one text):\n{}{page}",
+                listed.join("\n")
+            )},
+        ],
+    });
+    if b.no_thinking {
+        body["chat_template_kwargs"] = json!({"enable_thinking": false, "thinking": false});
+    }
+    body
+}
+
+/// The option the chat model named (from 0; None for "none of these").
+fn parse_backup(v: &Value, options: usize, none: bool) -> Option<Option<usize>> {
+    let said = v.get("choices")?.get(0)?.get("message")?.get("content")?.as_str()?;
+    let digits: String = said.chars().skip_while(|c| !c.is_ascii_digit()).take_while(char::is_ascii_digit).collect();
+    match digits.parse::<usize>().ok()? {
+        0 => none.then_some(None),
+        n => (n <= options).then_some(Some(n - 1)),
+    }
+}
+
+/// [`choice`], with the backup model's answer when the first is unsure or
+/// silent. The last value is whether the backup gave the answer.
+pub fn choice_or_backup(
+    cfg: &DeciderConfig,
+    question: &str,
+    page: &str,
+    options: &[&str],
+    none: bool,
+) -> Option<(Option<usize>, f64, bool)> {
+    let first = choice(cfg, question, page, options, none);
+    let kept = first.map(|(pick, sure)| (pick, sure, false));
+    if first.is_some_and(|(_, sure)| sure >= cfg.min_confidence) {
+        return kept;
+    }
+    let Some(b) = &cfg.backup else { return kept };
+    let Some(key) = b.api_key() else { return kept };
+    let url = format!("{}/chat/completions", b.base_url.trim_end_matches('/'));
+    let body = backup_body(b, question, page, options, none);
+    match post(&url, &key, cfg.timeout_ms, &body, false).and_then(|v| parse_backup(&v, options.len(), none)) {
+        Some(pick) => Some((pick, first.map(|f| f.1).unwrap_or_default(), true)),
+        None => kept,
+    }
+}
+
 /// Below this, a heard phrase is taken as not meant for the agent.
 pub const NOT_ADDRESSED: f64 = 0.2;
 
@@ -636,6 +744,19 @@ pub fn done_call(p: Option<f64>) -> DoneCall {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_choice_keeps_the_spaces_and_reads_the_answer_back() {
+        let b = choice_body("m", "Which line has the bug?", "Snippet 1", &["def f():", "    retrun 1"], true);
+        assert_eq!(b["state"]["options"], "1: def f():\n2:     retrun 1");
+        let c = b["questions"]["answer"]["criteria"].as_object().unwrap();
+        assert!(c.len() == 3 && c.contains_key("none"));
+        let said = |k: &str| json!({"answers": {"answer": {"choice": k, "confidence": 0.9}}});
+        assert_eq!(parse_choice(&said("o2"), 2), Some((Some(1), 0.9)));
+        assert_eq!(parse_choice(&said("none"), 2), Some((None, 0.9)));
+        assert_eq!(parse_choice(&said("o3"), 2), None, "no such option");
+        assert_eq!(parse_choice(&said("o0"), 2), None);
+    }
+
     #[test]
     fn no_blind_aim_when_the_target_is_not_seen() {
         let a = Answer { pick: Some((Pick::Aim, 0.88)), visible: Some(0.1), found: None };
@@ -972,6 +1093,51 @@ mod tests {
     /// Which heard phrases Jev takes as meant for the agent, with the key
     /// from the user's config: PROBE_PHRASES="a|b|c"
     /// `cargo test --release jev_addressed_probe -- --ignored --nocapture`
+    #[test]
+    fn the_backup_answers_with_a_number() {
+        let b = BackupConfig::default();
+        let body = backup_body(&b, "Which line has the bug?", "Snippet 1", &["def f():", "    retrun 1"], true);
+        let user = body["messages"][1]["content"].as_str().unwrap();
+        assert!(user.contains("2:     retrun 1") && user.contains("Snippet 1"), "{user}");
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+        let off = BackupConfig { no_thinking: false, ..b };
+        assert!(backup_body(&off, "q", "", &["a", "b"], false).get("chat_template_kwargs").is_none());
+        let said = |t: &str| json!({"choices": [{"message": {"content": t}}]});
+        assert_eq!(parse_backup(&said("2"), 2, false), Some(Some(1)));
+        assert_eq!(parse_backup(&said("Line 1."), 2, false), Some(Some(0)));
+        assert_eq!(parse_backup(&said("0"), 2, true), Some(None));
+        assert_eq!(parse_backup(&said("0"), 2, false), None, "none was not offered");
+        assert_eq!(parse_backup(&said("3"), 2, true), None, "no such option");
+        assert_eq!(parse_backup(&said(""), 2, true), None);
+    }
+
+    /// The snippets of bench/bugs.json, off screen, with `[decider]` (and its
+    /// backup) from the config.
+    #[test]
+    #[ignore]
+    fn bugs_probe() {
+        let cfg = crate::config::Config::load().expect("config").decider.expect("[decider]");
+        let all: Value = serde_json::from_str(include_str!("../bench/bugs.json")).unwrap();
+        let q = "One line of this code has a bug: a syntax error, a crash, or a wrong result. Which line must change to fix it?";
+        let (mut right, mut asked, mut ms) = (0, 0, Vec::new());
+        let all = all["snippets"].as_array().unwrap();
+        for s in all {
+            let lines: Vec<&str> = s["lines"].as_array().unwrap().iter().map(|l| l.as_str().unwrap()).collect();
+            let t = Instant::now();
+            let a = choice_or_backup(&cfg, q, "", &lines, false);
+            ms.push(t.elapsed().as_millis());
+            let ok = a.and_then(|a| a.0) == s["bug"].as_u64().map(|b| b as usize);
+            right += u32::from(ok);
+            asked += u32::from(a.is_some_and(|a| a.2));
+            if !ok {
+                println!("BUGS wrong: {} {a:?}", s["name"]);
+            }
+        }
+        ms.sort_unstable();
+        let n = ms.len();
+        println!("BUGS {right}/{n} right, backup asked {asked} times, median {} ms, mean {} ms", ms[n / 2], ms.iter().sum::<u128>() / n as u128);
+    }
+
     #[test]
     #[ignore]
     fn jev_addressed_probe() {

@@ -11,6 +11,7 @@ listed too, so nobody has to try them again.
 - [Clicks on named controls](#clicks-on-named-controls)
 - [Acting without narrating](#acting-without-narrating)
 - [Reaction speed: the reflex engine](#reaction-speed-the-reflex-engine)
+- [Questions against the clock: quickfire](#questions-against-the-clock-quickfire)
 - [Live call latency](#live-call-latency)
 - [The advisor model](#the-advisor-model)
 - [Ideas that did not help](#ideas-that-did-not-help)
@@ -228,6 +229,91 @@ input 0.07 ms. This is not a like-for-like comparison: the reflex engine reacts
 locally, and the model only sets its goal. The point is architectural:
 anything that needs a reaction should not wait for a model round trip.
 
+## Questions against the clock: quickfire
+
+[`bench/bugs.html`](../bench/bugs.html) shows one code snippet at a time, and you
+click the line with the bug. After each answer it waits 350 ms, as quiz pages
+do, and it times the whole round itself. The 40 snippets in
+[`bench/bugs.json`](../bench/bugs.json) (20 JavaScript, 20 Python) were written
+for this repo.
+
+The model sets the question once with the `quickfire` tool. Local code then
+reads the options from Accessibility, asks the decision model (Jev) which one
+answers the question, clicks it, and waits for the next.
+
+Measured on 2026-12-20 in Chrome 159, real clicks, the page as the judge:
+
+| Round (20 snippets) | Right | Round time | Of that, the page's own pauses | Question seen → clicked |
+|---|---:|---:|---:|---:|
+| JavaScript, order 2 | **20/20** | 9.03 s | 7.00 s | 71 ms |
+| JavaScript, order 3 | **20/20** | 9.18 s | 7.00 s | 82 ms |
+| Python, order 2 | 18/20 | 8.88 s | 7.00 s | 67 ms |
+| Python, order 3 | 18/20 | 9.28 s | 7.00 s | 84 ms |
+
+- **Where the time goes.** Reading the page takes 1–2 ms and the decision about
+  70 ms. The other 30 ms or so per question is the browser showing the change.
+- **What it gets wrong.** Asked off screen, the decision model finds 37–38 of the
+  40. It misses a wrongly indented line, which it is unsure of, and an `or` that
+  should be `and`, which it is sure of. The tool's report lists the answers it
+  was under 50% sure of, so that list doesn't catch everything.
+- **Indentation matters a little.** With the spaces stripped it found 37 in both
+  runs, and 38 with them. Asking twice in different words gained nothing.
+- **What it won't press.** The page ends with a decoy "Submit score" button.
+  quickfire stays inside the group of options it started on and never presses
+  a button that sends, submits or buys. The decoy was not pressed in any run.
+
+**On a page we didn't write.** Qodo's [Bug Chase](https://www.qodo.ai/bugechasegame/)
+is the same kind of round, with 30 Python snippets. One full round on 2026-12-21,
+by the game's own results screen: **25/30 in 19 s**. quickfire took 82 ms from
+question to click on average; 10.5 s of the round is the game's fixed 350 ms
+pause after each answer. The score was not submitted: the contest there
+doesn't allow automated entries.
+
+That was the fourth try. The first three stopped on the first snippet, and led to
+two fixes: a clickable box around the whole page is no longer taken for an
+option, and options the decision model first calls "not an answer" get a second
+look. The third cause is still there: in a wide window an animation on that page
+covers the code and takes the clicks, so the round was played in a window 780 px
+wide.
+
+### A backup for what Jev is unsure of
+
+With `[decider.backup]` set, quickfire asks a second, larger model whenever Jev is
+under `min_confidence` (0.7). To pick it, all 23 chat models on Nebius got the 40
+snippets on 2026-12-21, one at a time, with thinking off (temperature 0).
+Those that got at least 39 at once, and Jev:
+
+| Model | Right of 40, each run | Median answer |
+|---|---|---:|
+| Jev | 38, 38, 38 | 71 ms |
+| **zai-org/GLM-5.2** | **40, 40, 40** | **335 ms** |
+| moonshotai/Kimi-K3.1-Pro | 40, 40, 40 | 440–508 ms |
+| NousResearch/Hermes-4-405B | 40, 39, 39 | 319–329 ms |
+| moonshotai/Kimi-K3 | 39, 40, 39 | 294–308 ms |
+| nvidia/Nemotron-3.5-Super-VL | 39, 39, 39 | 340–343 ms |
+| nvidia/Nemotron-3-Ultra-550b-a55b | 39, 39, 39 | 354–378 ms |
+| Qwen/Qwen3.8-27B | 39, 39, 39 | 345–361 ms |
+| deepseek-ai/DeepSeek-V4.1-Flash-1017 | 39, 39, 39 | 365–497 ms |
+
+Five models returned nothing with thinking off, and a sixth often did. With low
+effort thinking they got 39–40 in one run, in 399–789 ms.
+
+- **Together:** Jev with GLM-5.2 behind it gets **39/40** in all three runs of
+  `bugs_probe`, against 37–38 for Jev alone. It asks GLM-5.2 about 4 of the 40,
+  so the mean answer goes from about 75 to 113 ms and the median doesn't change.
+  The miss left is one Jev is 90% sure of.
+- **The wording counts.** Told to "pick the option that answers the question",
+  GLM-5.2 got one snippet wrong every time that it gets right when told to
+  "reply with the number only".
+- **All at once.** The 30 Python snippets of Qodo's game, sent at the same moment
+  over open connections, three races each: Jev alone 22–24 right in 0.13–0.21 s,
+  Jev with GLM-5.2 26 right in 0.58–0.74 s, GLM-5.2 alone 27–28 right in
+  0.92–1.21 s. That is only the models' part: no screen, no clicks and none of the
+  game's pauses, so it is not a time for the game.
+
+Limits: macOS only, needs `[decider]` set up, the options must be readable
+through Accessibility (not drawn on a canvas), and nothing may cover them.
+
 ## Live call latency
 
 Gemini Live (`gemini-4-live`), all tools loaded:
@@ -307,6 +393,15 @@ PROBE_FRAME=shot.jpg PROBE_ASK="Click the Polish button." \
 # The advisor on a screenshot
 PROBE_FRAME=shot.jpg PROBE_ASK="polish my draft" \
   cargo test --release advisor_probe -- --ignored --nocapture
+
+# Questions against the clock (needs Accessibility and [decider]; clicks for real)
+python3 -m http.server 8123 --bind 127.0.0.1 --directory bench &
+open -a "Google Chrome" "http://localhost:8123/bugs.html?lang=js&seed=2"
+sleep 5; cargo run --release -- --quickfire \
+  "One line of this code has a bug: a syntax error, a crash, or a wrong result. Which line must change to fix it?" Start
+
+# The same snippets off screen: the decision model, and its backup if configured
+cargo test bugs_probe -- --ignored --nocapture
 
 # Reflex engine (needs Screen Recording + Accessibility)
 cargo run --release -- --bench-reflex --seconds 30

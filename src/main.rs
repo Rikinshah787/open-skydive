@@ -33,6 +33,7 @@ mod macsound;
 mod vdisplay;
 mod realtime;
 mod redact;
+mod quickfire;
 mod reflex;
 mod shared;
 mod skills;
@@ -146,6 +147,20 @@ fn main() -> anyhow::Result<()> {
                     .ok_or_else(|| anyhow::anyhow!("icon size"))?
                     .save(&path)?;
                 println!("{path}");
+                return Ok(());
+            }
+            "--quickfire" => {
+                // Test aid: `--quickfire QUESTION [START]` answers the
+                // questions in the front window, as the tool does, for real.
+                let question = args.next().ok_or_else(|| anyhow::anyhow!("--quickfire QUESTION [START]"))?;
+                let spec = quickfire::Spec { question, start: args.next(), seconds: 120.0, max_answers: None };
+                let cfg = config::Config::load()?;
+                let decider = cfg.decider.clone().ok_or_else(|| anyhow::anyhow!("no [decider] in the config"))?;
+                let shared = shared::Shared::new(cfg);
+                // Moving the mouse stops it, as in the app.
+                watch::start(shared.clone());
+                let mut ctl = control::Controller::new(shared.clone())?;
+                println!("{}", quickfire::run(&mut ctl, &shared, &decider, &spec)?.summary());
                 return Ok(());
             }
             "--ax-click" => {

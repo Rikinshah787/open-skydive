@@ -774,6 +774,7 @@ impl Agent {
             let mut system = self.system_prompt(cfg, &brain_cfg, use_eyes);
             system.push_str(&extensions_prompt(&active_skills, false));
             let mut specs = tools::specs();
+            specs.extend(tools::quickfire_spec(cfg));
             specs.extend(extension_specs(&active_skills));
             self.shared.set_status(Status::Thinking);
 
@@ -2408,6 +2409,21 @@ impl Agent {
                 }
                 ok(&summary)
             }
+            Action::Quickfire(spec) => {
+                let decider = self.shared.config.read().decider.clone();
+                let decider = decider.ok_or_else(|| anyhow::anyhow!("quickfire needs the decision model (Settings: Jev)"))?;
+                self.shared.set_status(Status::Acting(spec.describe()));
+                let shared = self.shared.clone();
+                let report = crate::quickfire::run(self.ctl_mut()?, &shared, &decider, spec)?;
+                self.last_input_at = Some(Instant::now());
+                let summary = report.summary();
+                self.shared.push_feed(FeedKind::System, summary.clone());
+                self.log("quickfire", &summary);
+                if matches!(report.stop, crate::quickfire::StopReason::Stopped | crate::quickfire::StopReason::TakenOver) {
+                    return Err(Interrupted.into());
+                }
+                ok(&summary)
+            }
             Action::Done { summary } => {
                 // In a live call the model says its own summary out loud.
                 let live = self.shared.live.load(Ordering::SeqCst);
@@ -2800,6 +2816,7 @@ fn guided(action: &Action) -> bool {
             | Action::QuitApp { .. }
             | Action::ComposeEmail { .. }
             | Action::Reflex(_)
+            | Action::Quickfire(_)
     )
 }
 

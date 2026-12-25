@@ -1371,6 +1371,7 @@ fn setup(
     system.push_str(&super::extensions_prompt(&active_skills, false));
     system.push_str(&crate::lessons::prompt());
     let mut specs = crate::tools::specs();
+    specs.extend(crate::tools::quickfire_spec(cfg));
     specs.extend(super::extension_specs(&active_skills));
     specs.push(find_spec());
     specs.push(point_spec());

@@ -510,7 +510,7 @@ pub fn web_area() -> Option<(f64, f64, f64, f64)> {
     tree::web_area(&mac::Mac)
 }
 #[cfg(target_os = "macos")]
-pub use mac::{screen_key, trusted};
+pub use mac::{PageReader, screen_key, trusted};
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -705,6 +705,31 @@ pub fn web_area() -> Option<(f64, f64, f64, f64)> {
     None
 }
 
+
+/// Reading a page is only there on macOS so far.
+#[cfg(not(target_os = "macos"))]
+pub struct PageReader;
+#[cfg(not(target_os = "macos"))]
+impl PageReader {
+    pub fn open() -> Option<Self> {
+        None
+    }
+    pub fn read(&self) -> Option<Node> {
+        None
+    }
+}
+
+/// One piece of a page as Accessibility gives it, read whole by
+/// [`PageReader`]. `text` is its own text with its spaces kept (code needs
+/// its indentation); `press` is whether it can be clicked.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Node {
+    pub role: String,
+    pub text: String,
+    pub frame: (f64, f64, f64, f64),
+    pub press: bool,
+    pub kids: Vec<Node>,
+}
 
 #[cfg(test)]
 mod tests {

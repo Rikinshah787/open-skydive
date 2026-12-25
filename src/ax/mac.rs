@@ -1,7 +1,7 @@
-use super::actionable;
-use super::tree::Tree;
+use super::tree::{Tree, find_web_area};
+use super::{Node, actionable};
 use std::ffi::{CStr, CString, c_char, c_void};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 type CFTypeRef = *const c_void;
 
@@ -35,11 +35,16 @@ unsafe extern "C" {
     fn AXUIElementPerformAction(e: CFTypeRef, action: CFTypeRef) -> i32;
     fn AXUIElementCopyActionNames(e: CFTypeRef, out: *mut CFTypeRef) -> i32;
     fn AXValueGetValue(v: CFTypeRef, kind: u32, out: *mut c_void) -> bool;
+    fn AXValueGetTypeID() -> usize;
+    fn AXUIElementCopyMultipleAttributeValues(e: CFTypeRef, attrs: CFTypeRef, options: u32, out: *mut CFTypeRef) -> i32;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     static kCFBooleanTrue: CFTypeRef;
+    static kCFTypeArrayCallBacks: c_void;
+    fn CFEqual(a: CFTypeRef, b: CFTypeRef) -> bool;
+    fn CFArrayCreate(alloc: CFTypeRef, values: *const CFTypeRef, n: isize, callbacks: CFTypeRef) -> CFTypeRef;
     fn CFRelease(r: CFTypeRef);
     fn CFRetain(r: CFTypeRef) -> CFTypeRef;
     fn CFGetTypeID(r: CFTypeRef) -> usize;
@@ -157,8 +162,13 @@ fn wake(pid: i32) -> bool {
         return false;
     }
     let app = Owned(unsafe { AXUIElementCreateApplication(pid) });
-    let key = cfstr("AXManualAccessibility");
-    unsafe { AXUIElementSetAttributeValue(app.0, key.0, kCFBooleanTrue) };
+    let set = |name: &str| unsafe { AXUIElementSetAttributeValue(app.0, cfstr(name).0, kCFBooleanTrue) };
+    // Electron apps take the first; Chrome refuses it (-25205, seen in
+    // 159) and builds its pages about 2 s after the second, though it
+    // reports an error for that one too.
+    if set("AXManualAccessibility") != 0 {
+        set("AXEnhancedUserInterface");
+    }
     true
 }
 
@@ -230,12 +240,24 @@ pub fn screen_key(at: Option<(f64, f64)>) -> Option<String> {
 
 fn front_window() -> Option<Owned> {
     let sys = Owned(unsafe { AXUIElementCreateSystemWide() });
-    let app = attr(sys.0, "AXFocusedApplication")?;
-    let mut pid = 0;
-    if unsafe { AXUIElementGetPid(app.0, &mut pid) } == 0 && pid > 0 && wake(pid) {
-        std::thread::sleep(Duration::from_millis(150));
-    }
-    attr(app.0, "AXFocusedWindow").or_else(|| attr(app.0, "AXMainWindow"))
+    let window = |app: Owned| {
+        let mut pid = 0;
+        if unsafe { AXUIElementGetPid(app.0, &mut pid) } == 0 && pid > 0 && wake(pid) {
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        attr(app.0, "AXFocusedWindow").or_else(|| attr(app.0, "AXMainWindow"))
+    };
+    // The system-wide question can fail for as long as an app is in
+    // front (error -25204, seen with Chrome) or name one without a
+    // window; then ask which app is frontmost instead.
+    attr(sys.0, "AXFocusedApplication").and_then(window).or_else(|| {
+        let pid = crate::apps::front_pid()?;
+        let win = window(Owned(unsafe { AXUIElementCreateApplication(pid) }));
+        if win.is_none() {
+            log::debug!("ax: no window for the front app (pid {pid})");
+        }
+        win
+    })
 }
 
 pub struct Mac;
@@ -304,4 +326,103 @@ impl Tree for Mac {
     fn secure(&self, n: &Owned) -> bool {
         attr_string(n.0, "AXSubrole").as_deref() == Some("AXSecureTextField")
     }
+}
+
+/// Reads the front window's page (or the whole window, in an app that
+/// isn't a browser) again and again, quickly: the page is looked up
+/// once, and each element's details come in one call.
+pub struct PageReader {
+    root: Owned,
+    attrs: Owned,
+    press: Owned,
+}
+
+/// What each element is asked for, in this order.
+const READ: [&str; 7] = ["AXRole", "AXPosition", "AXSize", "AXValue", "AXTitle", "AXDescription", "AXChildren"];
+/// More than this on one page and the rest is left out.
+const READ_CAP: usize = 1500;
+
+impl PageReader {
+    pub fn open() -> Option<Self> {
+        let win = front_window()?;
+        let root = find_web_area(&Mac, retained(win.0)).unwrap_or(win);
+        let names: Vec<Owned> = READ.iter().map(|n| cfstr(n)).collect();
+        let raw: Vec<CFTypeRef> = names.iter().map(|n| n.0).collect();
+        // The array keeps its own references to the names.
+        let attrs = Owned(unsafe {
+            CFArrayCreate(std::ptr::null(), raw.as_ptr(), raw.len() as isize, &raw const kCFTypeArrayCallBacks as CFTypeRef)
+        });
+        (!attrs.0.is_null()).then(|| Self { root, attrs, press: cfstr("AXPress") })
+    }
+
+    /// The page now; None when it is gone or takes too long.
+    pub fn read(&self) -> Option<Node> {
+        let mut left = READ_CAP;
+        let deadline = Instant::now() + Duration::from_millis(300);
+        // Half a page is no answer: options could be missing from it.
+        self.node(self.root.0, deadline, &mut left).filter(|_| Instant::now() < deadline)
+    }
+
+    fn node(&self, e: CFTypeRef, deadline: Instant, left: &mut usize) -> Option<Node> {
+        if *left == 0 || Instant::now() > deadline {
+            return None;
+        }
+        *left -= 1;
+        let mut out: CFTypeRef = std::ptr::null();
+        if unsafe { AXUIElementCopyMultipleAttributeValues(e, self.attrs.0, 0, &mut out) } != 0 || out.is_null() {
+            return None;
+        }
+        let vals = Owned(out);
+        if unsafe { CFGetTypeID(vals.0) != CFArrayGetTypeID() || CFArrayGetCount(vals.0) != READ.len() as isize } {
+            return None;
+        }
+        // Borrowed from `vals`, which outlives every use below.
+        let v = |i: isize| unsafe { CFArrayGetValueAtIndex(vals.0, i) };
+        let role = string_of(v(0)).unwrap_or_default();
+        let text = match role.as_str() {
+            "AXStaticText" => string_of(v(3)),
+            // What was typed into a field is not the page's text.
+            "AXTextField" | "AXTextArea" | "AXSecureTextField" | "AXWebArea" => None,
+            _ => [4, 5].into_iter().filter_map(|i| string_of(v(i))).find(|s| !s.trim().is_empty()),
+        }
+        .unwrap_or_default();
+        let frame = frame_of(v(1), v(2)).unwrap_or_default();
+        let kids_ref = v(6);
+        let mut kids = Vec::new();
+        if role != "AXStaticText" && !kids_ref.is_null() && unsafe { CFGetTypeID(kids_ref) == CFArrayGetTypeID() } {
+            for i in 0..unsafe { CFArrayGetCount(kids_ref) } {
+                let k = unsafe { CFArrayGetValueAtIndex(kids_ref, i) };
+                if !k.is_null() {
+                    kids.extend(self.node(k, deadline, left));
+                }
+            }
+        }
+        let press = super::pressable(&role) || (role == "AXGroup" && self.can_press(e));
+        Some(Node { role, text, frame, press, kids })
+    }
+
+    /// Whether a plain box answers clicks (a page can make anything a button).
+    fn can_press(&self, e: CFTypeRef) -> bool {
+        let mut out: CFTypeRef = std::ptr::null();
+        if unsafe { AXUIElementCopyActionNames(e, &mut out) } != 0 || out.is_null() {
+            return false;
+        }
+        let names = Owned(out);
+        (0..unsafe { CFArrayGetCount(names.0) })
+            .any(|i| unsafe { CFEqual(CFArrayGetValueAtIndex(names.0, i), self.press.0) })
+    }
+}
+
+fn frame_of(pos: CFTypeRef, size: CFTypeRef) -> Option<(f64, f64, f64, f64)> {
+    let is_value = |r: CFTypeRef| !r.is_null() && unsafe { CFGetTypeID(r) == AXValueGetTypeID() };
+    if !is_value(pos) || !is_value(size) {
+        return None;
+    }
+    let mut p = CGPoint::default();
+    let mut s = CGSize::default();
+    let ok = unsafe {
+        AXValueGetValue(pos, AX_POINT, &mut p as *mut CGPoint as *mut c_void)
+            && AXValueGetValue(size, AX_SIZE, &mut s as *mut CGSize as *mut c_void)
+    };
+    ok.then_some((p.x, p.y, s.w, s.h))
 }
